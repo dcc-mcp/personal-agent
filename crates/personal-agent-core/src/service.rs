@@ -13,24 +13,30 @@ use crate::projection::{TaskPhase, UpstreamReferences};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ServiceError {
     EmptyField(&'static str),
+    Unauthorized { reason: String },
     PermissionDenied { scope: String, reason: String },
+    Conflict { reason: String },
     TaskNotFound { task_id: String },
     SessionNotFound { session_id: String },
     InvalidTransition { from: TaskPhase, to: TaskPhase },
+    Transport { reason: String },
 }
 
 impl fmt::Display for ServiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyField(field) => write!(f, "field `{field}` must not be empty"),
+            Self::Unauthorized { reason } => write!(f, "unauthorized: {reason}"),
             Self::PermissionDenied { scope, reason } => {
                 write!(f, "permission denied for scope `{scope}`: {reason}")
             }
+            Self::Conflict { reason } => write!(f, "conflict: {reason}"),
             Self::TaskNotFound { task_id } => write!(f, "task `{task_id}` not found"),
             Self::SessionNotFound { session_id } => write!(f, "session `{session_id}` not found"),
             Self::InvalidTransition { from, to } => {
                 write!(f, "invalid task transition from {from:?} to {to:?}")
             }
+            Self::Transport { reason } => write!(f, "transport error: {reason}"),
         }
     }
 }

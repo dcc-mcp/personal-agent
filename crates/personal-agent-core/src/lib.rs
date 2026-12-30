@@ -23,3 +23,11 @@ pub mod service;
 /// Two independent disposable client surface adapters for multi-surface tests.
 #[cfg(feature = "service")]
 pub mod adapters;
+
+/// Minimal zero-dependency HTTP/1.1 loopback and JSON wire helpers.
+#[cfg(feature = "http-adapter")]
+mod http_wire;
+
+/// Opt-in synchronous HTTP authority adapter for an isolated loopback CueMesh service.
+#[cfg(feature = "http-adapter")]
+pub mod http_adapter;

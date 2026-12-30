@@ -27,11 +27,16 @@ protocol and does not advertise a working adapter.
 | policy | Quiet-by-default product decision and scoped trigger evaluation |
 | projection | Upstream identity references and surface projection views |
 | service | Thin service facade over `UpstreamAuthority` plus two disposable client adapters (`cli`, `panel`) |
+| http-adapter | Opt-in synchronous HTTP/1.1 loopback adapter implementing `UpstreamAuthority` against CueMesh `v0.18.0` personal/user-task endpoints (zero extra dependencies) |
 
 No feature can launch a live task, contact an account, configure a model, or
-enable permissions. Acceptance tests use an isolated test-only fixture authority
-and do not connect to CueMesh or persist state. The crate is marked unpublished
-until live integration is verified. No release publishing workflow is enabled.
+enable permissions. Acceptance tests in `service_acceptance.rs` use an isolated
+in-memory fixture authority. Tests in `http_adapter_loopback.rs` use an
+in-process **protocol-simulation loopback server** rather than an official
+`cuemesh-v0.18.0` binary; live binary end-to-end verification remains a
+separate gate before claiming live integration readiness. The crate is marked
+unpublished until live integration is verified. No release publishing workflow
+is enabled.
 
 ## Acceptance before readiness
 
