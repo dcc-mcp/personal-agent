@@ -740,7 +740,8 @@ impl CueMeshHttpAuthority {
     }
 
     /// Delegate a child run under `parent_run_id` via
-    /// `POST /api/v1/sessions/{session_id}/subagents/assign`.
+    /// `POST /api/v1/sessions/{session_id}/subagents/assign` using the
+    /// CueMesh `v0.18.0` `AssignSubagentInput` contract.
     pub fn assign_subagent(
         &self,
         req: &SubagentAssignRequest,
@@ -749,10 +750,23 @@ impl CueMeshHttpAuthority {
         require_non_empty("agent_id", &req.agent_id)?;
         require_non_empty("prompt", &req.prompt)?;
         require_non_empty("parent_run_id", &req.parent_run_id)?;
+        let key = req
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .ok_or(ServiceError::EmptyField("idempotency_key"))?;
+
+        let mut recipient = BTreeMap::new();
+        recipient.insert("agent_id".into(), JsonValue::String(req.agent_id.clone()));
+        recipient.insert("label".into(), JsonValue::String(req.agent_id.clone()));
+        recipient.insert("task".into(), JsonValue::String(req.prompt.clone()));
+        recipient.insert("instructions".into(), JsonValue::String(String::new()));
+        recipient.insert("skill_ids".into(), JsonValue::Array(Vec::new()));
 
         let mut payload = BTreeMap::new();
-        payload.insert("agent_id".into(), JsonValue::String(req.agent_id.clone()));
-        payload.insert("prompt".into(), JsonValue::String(req.prompt.clone()));
+        payload.insert("key".into(), JsonValue::String(key.to_string()));
+        payload.insert("recipient".into(), JsonValue::Object(recipient));
         payload.insert(
             "parent_run_id".into(),
             JsonValue::String(req.parent_run_id.clone()),
@@ -765,11 +779,18 @@ impl CueMeshHttpAuthority {
         let value = self.request_json(
             "POST",
             &path,
-            req.idempotency_key.as_deref(),
+            Some(key),
             Some(&body),
             Some(&req.parent_run_id),
         )?;
-        parse_child_run(&value, Some(&req.parent_run_id))
+        let children = value
+            .get("children")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| ServiceError::Transport {
+                reason: "subagent assign response missing `children` array".into(),
+            })?;
+        let selected = select_assigned_child(children, &req.agent_id, &req.agent_id)?;
+        parse_child_run(selected, Some(&req.parent_run_id))
     }
 
     /// List child runs associated with `parent_run_id` via
@@ -1268,6 +1289,42 @@ fn has_capability(caps: &[String], required: Option<&str>) -> bool {
     }
 }
 
+fn select_assigned_child<'a>(
+    children: &'a [JsonValue],
+    agent_id: &str,
+    label: &str,
+) -> Result<&'a JsonValue, ServiceError> {
+    if children.is_empty() {
+        return Err(ServiceError::Transport {
+            reason: "subagent assign response returned empty `children` array".into(),
+        });
+    }
+    let by_agent: Vec<&JsonValue> = children
+        .iter()
+        .filter(|item| item.get_str("agent_id") == Some(agent_id))
+        .collect();
+    if by_agent.len() == 1 {
+        return Ok(by_agent[0]);
+    }
+    if by_agent.len() > 1 {
+        let by_label: Vec<&JsonValue> = by_agent
+            .into_iter()
+            .filter(|item| item.get_str("label") == Some(label))
+            .collect();
+        if by_label.len() == 1 {
+            return Ok(by_label[0]);
+        }
+        return Err(ServiceError::Transport {
+            reason: format!(
+                "ambiguous subagent assign response: multiple children matched agent `{agent_id}`"
+            ),
+        });
+    }
+    Err(ServiceError::Transport {
+        reason: format!("subagent assign response did not contain child for agent `{agent_id}`"),
+    })
+}
+
 fn parse_child_run(
     value: &JsonValue,
     default_parent: Option<&str>,
@@ -1275,6 +1332,7 @@ fn parse_child_run(
     let child_id = value
         .get_str("child_id")
         .or_else(|| value.get_str("child_run_id"))
+        .or_else(|| value.get_str("session_id"))
         .or_else(|| value.get_str("id"))
         .or_else(|| value.get_str("run_id"))
         .ok_or_else(|| ServiceError::Transport {

@@ -30,9 +30,12 @@ const ASSISTANT_ID: &str = "assistant-configured";
 
 #[derive(Clone)]
 struct ChildState {
-    child_id: String,
+    assign_key: String,
+    child_session_id: String,
+    child_run_id: String,
     parent_run_id: String,
     agent_id: String,
+    label: String,
     status: String,
 }
 
@@ -272,17 +275,56 @@ fn route(
     }
 
     if method == "POST" && path == "/api/v1/sessions/sess-product/subagents/assign" {
+        // Strictly enforce CueMesh v0.18.0 AssignSubagentInput shape (deny_unknown_fields).
+        if !body.contains("\"recipient\":{") || body.contains("\"prompt\":") {
+            return (
+                422,
+                r#"{"error":"invalid AssignSubagentInput payload"}"#.into(),
+            );
+        }
+        let Some(assign_key) = json_str(body, "key")
+            .filter(|k| !k.trim().is_empty())
+            .map(str::to_string)
+        else {
+            return (422, r#"{"error":"missing key"}"#.into());
+        };
+        if let Some(existing) = guard.children.values().find(|c| c.assign_key == assign_key) {
+            return (
+                200,
+                format!(
+                    r#"{{"children":[{{"proposal_id":"prop_{}","agent_id":"{}","session_id":"{}","run_id":"{}","label":"{}","status":"{}"}}]}}"#,
+                    existing.child_run_id,
+                    existing.agent_id,
+                    existing.child_session_id,
+                    existing.child_run_id,
+                    existing.label,
+                    existing.status
+                ),
+            );
+        }
         guard.next_child += 1;
         guard.next_seq += 1;
-        let child_id = format!("child-{}", guard.next_child);
-        let agent_id = json_str(body, "agent_id").unwrap_or("").to_string();
+        let n = guard.next_child;
+        let child_session_id = format!("child-sess-{n}");
+        let child_run_id = format!("child-run-{n}");
+        let recipient_start = body.find("\"recipient\":{").unwrap_or(0);
+        let recipient_slice = &body[recipient_start..];
+        let agent_id = json_str(recipient_slice, "agent_id")
+            .unwrap_or("")
+            .to_string();
+        let label = json_str(recipient_slice, "label")
+            .unwrap_or(&agent_id)
+            .to_string();
         let parent_run_id = json_str(body, "parent_run_id").unwrap_or("").to_string();
         guard.children.insert(
-            child_id.clone(),
+            child_session_id.clone(),
             ChildState {
-                child_id: child_id.clone(),
+                assign_key,
+                child_session_id: child_session_id.clone(),
+                child_run_id: child_run_id.clone(),
                 parent_run_id: parent_run_id.clone(),
                 agent_id: agent_id.clone(),
+                label: label.clone(),
                 status: "running".into(),
             },
         );
@@ -290,16 +332,16 @@ fn route(
         guard.events.push(EventEntry {
             seq,
             session_id: "sess-product".into(),
-            run_id: child_id.clone(),
+            run_id: child_session_id.clone(),
             user_task_id: "ut-1".into(),
             parent_run_id: Some(parent_run_id.clone()),
-            child_run_id: Some(child_id.clone()),
+            child_run_id: Some(child_session_id.clone()),
             status: "running".into(),
         });
         return (
-            202,
+            200,
             format!(
-                r#"{{"child_id":"{child_id}","child_run_id":"{child_id}","parent_run_id":"{parent_run_id}","agent_id":"{agent_id}","status":"running"}}"#
+                r#"{{"children":[{{"proposal_id":"prop_{child_run_id}","agent_id":"{agent_id}","session_id":"{child_session_id}","run_id":"{child_run_id}","label":"{label}","status":"running"}}],"issue":null}}"#
             ),
         );
     }
@@ -314,12 +356,24 @@ fn route(
             .filter(|c| c.parent_run_id == parent_id)
             .map(|c| {
                 format!(
-                    r#"{{"child_id":"{}","parent_run_id":"{}","agent_id":"{}","status":"{}"}}"#,
-                    c.child_id, c.parent_run_id, c.agent_id, c.status
+                    r#"{{"proposal_id":"prop_{}","agent_id":"{}","session_id":"{}","run_id":"{}","label":"{}","parent_run_id":"{}","status":"{}"}}"#,
+                    c.child_run_id,
+                    c.agent_id,
+                    c.child_session_id,
+                    c.child_run_id,
+                    c.label,
+                    c.parent_run_id,
+                    c.status
                 )
             })
             .collect();
-        return (200, format!(r#"{{"children":[{}]}}"#, items.join(",")));
+        return (
+            200,
+            format!(
+                r#"{{"children":[{}],"parent":"{parent_id}","run_id":"{parent_id}"}}"#,
+                items.join(",")
+            ),
+        );
     }
 
     if method == "POST"
@@ -334,7 +388,8 @@ fn route(
         };
         child.status = "cancelled".into();
         let parent_run_id = child.parent_run_id.clone();
-        let agent_id = child.agent_id.clone();
+        let child_run_id = child.child_run_id.clone();
+        let label = child.label.clone();
         guard.next_seq += 1;
         let seq = guard.next_seq;
         guard.events.push(EventEntry {
@@ -349,7 +404,7 @@ fn route(
         return (
             200,
             format!(
-                r#"{{"child_id":"{child_id}","parent_run_id":"{parent_run_id}","agent_id":"{agent_id}","status":"cancelled"}}"#
+                r#"{{"parent_session_id":"sess-product","session_id":"{child_id}","run_id":"{child_run_id}","cancelled_run_ids":["{child_run_id}"],"label":"{label}","cancelled":true,"status":"cancelled"}}"#
             ),
         );
     }
@@ -610,6 +665,33 @@ fn full_product_flow_discovery_lineage_single_child_cancel_and_quiet_followup() 
             idempotency_key: Some("idem-child-2".into()),
         })
         .expect("assign child 2");
+    let missing_key = service.authority().assign_subagent(&SubagentAssignRequest {
+        session_id: "sess-product".into(),
+        agent_id: primary_agent.clone(),
+        prompt: "Summarize merged PRs".into(),
+        parent_run_id: parent_run_id.clone(),
+        idempotency_key: None,
+    });
+    assert!(matches!(
+        missing_key,
+        Err(ServiceError::EmptyField("idempotency_key"))
+    ));
+
+    let child_one_replayed = service
+        .authority()
+        .assign_subagent(&SubagentAssignRequest {
+            session_id: "sess-product".into(),
+            agent_id: primary_agent.clone(),
+            prompt: "Summarize merged PRs".into(),
+            parent_run_id: parent_run_id.clone(),
+            idempotency_key: Some("idem-child-1".into()),
+        })
+        .expect("replay child 1");
+    assert_eq!(child_one_replayed.child_id, child_one.child_id);
+    assert_eq!(child_one_replayed.run_id, child_one.run_id);
+    assert_ne!(child_one.child_id, child_two.child_id);
+    assert_ne!(child_one.run_id, child_two.run_id);
+
     let children = service
         .authority()
         .list_run_children(&parent_run_id)
