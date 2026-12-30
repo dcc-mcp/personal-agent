@@ -12,3 +12,4 @@ publish = false
 default = []
 policy = []
 projection = []
+service = ["policy", "projection"]
