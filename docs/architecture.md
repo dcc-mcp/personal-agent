@@ -27,19 +27,21 @@ protocol and does not advertise a working adapter.
 | policy | Quiet-by-default product decision and scoped trigger evaluation |
 | projection | Upstream identity references and surface projection views |
 | service | Thin service facade over `UpstreamAuthority` plus two disposable client adapters (`cli`, `panel`) |
-| http-adapter | Opt-in synchronous HTTP/1.1 loopback adapter implementing `UpstreamAuthority` against CueMesh `v0.18.0` personal/user-task endpoints (zero extra dependencies) |
+| http-adapter | Opt-in synchronous HTTP/1.1 loopback adapter implementing `UpstreamAuthority` against CueMesh `v0.18.0` personal, user-task, discovery (`agents`/`runtimes`/`bots`), subagent (`assign`/`children`/`cancel`), and memory update endpoints (zero extra dependencies) |
 
 No default feature can launch a live task, contact an account, configure a
 model, or enable permissions. When the opt-in `http-adapter` feature is
 explicitly enabled and configured with a loopback URL and bearer token,
 `CueMeshHttpAuthority` can send `POST /api/v1/personal/{agent_id}/runs` and
-related control/read requests to that loopback server. Acceptance tests in
-`service_acceptance.rs` use an isolated in-memory fixture authority. Tests in
-`http_adapter_loopback.rs` use an in-process **protocol-simulation loopback
-server** rather than an official `cuemesh-v0.18.0` binary; live binary
-end-to-end verification remains a separate gate before claiming live
-integration readiness. The crate is marked unpublished until live integration
-is verified. No release publishing workflow is enabled.
+related control/read/discovery/subagent requests to that loopback server.
+Acceptance tests in `service_acceptance.rs` use an isolated in-memory fixture
+authority. Tests in `http_adapter_loopback.rs` and
+`product_acceptance_loopback.rs` use in-process **protocol-simulation loopback
+servers** rather than an official `cuemesh-v0.18.0` binary; live binary
+end-to-end verification and the Desktop native host consumer stage remain
+separate gates before claiming live integration readiness. The crate is marked
+unpublished until live integration is verified. No release publishing workflow
+is enabled.
 
 ## Acceptance before readiness
 

@@ -577,10 +577,15 @@ fn shared_ids_across_cli_and_panel_clients_over_loopback() {
     let mut panel = PanelClientAdapter::new();
 
     let delegated = service
-        .handle_trigger(
+        .handle_goal_trigger(
             &fixture_goal(),
             "sess-loopback",
             &fixture_trigger("k-share-1"),
+            "Prepare the morning brief for today",
+            None,
+            None,
+            None,
+            None,
         )
         .expect("delegation succeeds");
     let task_id = match delegated {
@@ -618,10 +623,15 @@ fn revoked_token_is_rejected_with_unauthorized() {
     let mut service = PersonalAgentService::new(authority);
 
     let err = service
-        .handle_trigger(
+        .handle_goal_trigger(
             &fixture_goal(),
             "sess-loopback",
             &fixture_trigger("k-revoked"),
+            "Prepare the morning brief",
+            None,
+            None,
+            None,
+            None,
         )
         .expect_err("revoked token rejected");
     assert!(matches!(err, ServiceError::Unauthorized { .. }));
@@ -731,10 +741,15 @@ fn steer_stop_receipt_and_cancel_fallback() {
     .expect("fallback adapter");
     let mut service = PersonalAgentService::new(fallback_auth);
     let delegated = service
-        .handle_trigger(
+        .handle_goal_trigger(
             &fixture_goal(),
             "sess-loopback",
             &fixture_trigger("idem-fb"),
+            "Run fallback cancellation check",
+            None,
+            None,
+            None,
+            None,
         )
         .expect("delegation");
     let task_id = match delegated {
@@ -836,10 +851,15 @@ fn steer_refused_and_cancel_requested_are_not_terminal_cancelled() {
     .expect("adapter");
     let mut refused_svc = PersonalAgentService::new(refused_auth);
     let delegated = refused_svc
-        .handle_trigger(
+        .handle_goal_trigger(
             &fixture_goal(),
             "sess-loopback",
             &fixture_trigger("idem-ref"),
+            "Run refused cancel check",
+            None,
+            None,
+            None,
+            None,
         )
         .expect("delegate");
     let task_id = match delegated {
@@ -861,10 +881,15 @@ fn steer_refused_and_cancel_requested_are_not_terminal_cancelled() {
     .expect("adapter");
     let mut pending_svc = PersonalAgentService::new(pending_auth);
     let delegated = pending_svc
-        .handle_trigger(
+        .handle_goal_trigger(
             &fixture_goal(),
             "sess-loopback",
             &fixture_trigger("idem-pend"),
+            "Run pending cancel check",
+            None,
+            None,
+            None,
+            None,
         )
         .expect("delegate");
     let task_id = match delegated {
@@ -888,10 +913,15 @@ fn verify_preserves_receipt_when_run_response_omits_user_task_id() {
     let mut service = PersonalAgentService::new(authority);
 
     let delegated = service
-        .handle_trigger(
+        .handle_goal_trigger(
             &fixture_goal(),
             "sess-loopback",
             &fixture_trigger("idem-keep-ut"),
+            "Verify user_task_id retention",
+            None,
+            None,
+            None,
+            None,
         )
         .expect("delegate");
     let task_id = match delegated {
