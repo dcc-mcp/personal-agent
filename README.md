@@ -21,7 +21,9 @@ vx just check
 ```
 
 The dependency-free `personal-agent-core` crate builds with no optional
-features by default. `policy` and `projection` are independent prototype
-type contracts; enabling them does not enable an agent or a network service.
+features by default. `policy` and `projection` remain independent type
+contracts, and `service` adds the thin `UpstreamAuthority` service facade with
+two disposable client adapters (`cli`, `panel`) exercised against test-only
+fixtures; enabling them does not connect to a live runtime or network service.
 
 See [architecture and acceptance](docs/architecture.md). MIT licensed.

@@ -1,0 +1,177 @@
+//! Minimal service facade delegating execution and authorization upstream.
+//!
+//! This module does not implement a scheduler, durable ledger, or permission
+//! store. Callers supply an [`UpstreamAuthority`] representing the CueMesh
+//! contract boundary.
+
+use std::fmt;
+
+use crate::policy::{self, Decision, Goal, PolicyOutcome, Trigger};
+use crate::projection::{TaskPhase, UpstreamReferences};
+
+/// Errors surfaced across the service / authority boundary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServiceError {
+    EmptyField(&'static str),
+    PermissionDenied { scope: String, reason: String },
+    TaskNotFound { task_id: String },
+    SessionNotFound { session_id: String },
+    InvalidTransition { from: TaskPhase, to: TaskPhase },
+}
+
+impl fmt::Display for ServiceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyField(field) => write!(f, "field `{field}` must not be empty"),
+            Self::PermissionDenied { scope, reason } => {
+                write!(f, "permission denied for scope `{scope}`: {reason}")
+            }
+            Self::TaskNotFound { task_id } => write!(f, "task `{task_id}` not found"),
+            Self::SessionNotFound { session_id } => write!(f, "session `{session_id}` not found"),
+            Self::InvalidTransition { from, to } => {
+                write!(f, "invalid task transition from {from:?} to {to:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ServiceError {}
+
+/// Request forwarded to the upstream authority after a policy proposal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DelegationRequest {
+    pub goal_id: String,
+    pub session_id: String,
+    pub trigger_id: String,
+    pub idempotency_key: String,
+    pub scope: String,
+}
+
+/// Authoritative record returned by the upstream execution boundary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DelegationRecord {
+    pub refs: UpstreamReferences,
+    pub phase: TaskPhase,
+    pub idempotency_key: String,
+    pub scope: String,
+    pub seq: u64,
+}
+
+/// Snapshot of upstream-owned records for a single session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionSnapshot {
+    pub session_id: String,
+    pub records: Vec<DelegationRecord>,
+    pub latest_seq: u64,
+}
+
+/// Outcome of handling a trigger through product policy and upstream delegation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TriggerResult {
+    NoAction {
+        outcome: PolicyOutcome,
+    },
+    Delegated {
+        outcome: PolicyOutcome,
+        record: DelegationRecord,
+    },
+}
+
+/// Boundary trait representing CueMesh's sole scheduling, execution,
+/// persistence, and permission authority.
+pub trait UpstreamAuthority {
+    fn submit_delegation(
+        &mut self,
+        request: &DelegationRequest,
+    ) -> Result<DelegationRecord, ServiceError>;
+
+    fn verify_result(&mut self, task_id: &str) -> Result<DelegationRecord, ServiceError>;
+
+    fn cancel_task(&mut self, task_id: &str) -> Result<DelegationRecord, ServiceError>;
+
+    fn snapshot_session(&self, session_id: &str) -> Result<SessionSnapshot, ServiceError>;
+
+    fn events_since(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<DelegationRecord>, ServiceError>;
+}
+
+/// Thin product service coordinating policy checks with an upstream authority.
+#[derive(Debug)]
+pub struct PersonalAgentService<A: UpstreamAuthority> {
+    authority: A,
+}
+
+impl<A: UpstreamAuthority> PersonalAgentService<A> {
+    pub fn new(authority: A) -> Self {
+        Self { authority }
+    }
+
+    pub fn authority(&self) -> &A {
+        &self.authority
+    }
+
+    /// Evaluate a trigger once at the service boundary; only forward upstream
+    /// when product policy returns `Decision::ProposeDelegation`.
+    pub fn handle_trigger(
+        &mut self,
+        goal: &Goal,
+        session_id: &str,
+        trigger: &Trigger,
+    ) -> Result<TriggerResult, ServiceError> {
+        require_non_empty("goal.id", &goal.id)?;
+        require_non_empty("session_id", session_id)?;
+        require_non_empty("trigger.id", &trigger.id)?;
+        require_non_empty("trigger.idempotency_key", &trigger.idempotency_key)?;
+        require_non_empty("trigger.requested_scope", &trigger.requested_scope)?;
+
+        let outcome = policy::evaluate(goal, trigger);
+        if outcome.decision == Decision::NoAction {
+            return Ok(TriggerResult::NoAction { outcome });
+        }
+
+        let request = DelegationRequest {
+            goal_id: goal.id.clone(),
+            session_id: session_id.to_string(),
+            trigger_id: trigger.id.clone(),
+            idempotency_key: trigger.idempotency_key.clone(),
+            scope: trigger.requested_scope.clone(),
+        };
+        let record = self.authority.submit_delegation(&request)?;
+        Ok(TriggerResult::Delegated { outcome, record })
+    }
+
+    pub fn verify(&mut self, task_id: &str) -> Result<DelegationRecord, ServiceError> {
+        require_non_empty("task_id", task_id)?;
+        self.authority.verify_result(task_id)
+    }
+
+    pub fn cancel(&mut self, task_id: &str) -> Result<DelegationRecord, ServiceError> {
+        require_non_empty("task_id", task_id)?;
+        self.authority.cancel_task(task_id)
+    }
+
+    pub fn sync_session(&self, session_id: &str) -> Result<SessionSnapshot, ServiceError> {
+        require_non_empty("session_id", session_id)?;
+        self.authority.snapshot_session(session_id)
+    }
+
+    pub fn replay_since(
+        &self,
+        session_id: &str,
+        after_seq: u64,
+    ) -> Result<Vec<DelegationRecord>, ServiceError> {
+        require_non_empty("session_id", session_id)?;
+        self.authority.events_since(session_id, after_seq)
+    }
+}
+
+fn require_non_empty(field: &'static str, value: &str) -> Result<(), ServiceError> {
+    if value.trim().is_empty() {
+        Err(ServiceError::EmptyField(field))
+    } else {
+        Ok(())
+    }
+}

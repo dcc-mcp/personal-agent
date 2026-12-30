@@ -24,12 +24,14 @@ protocol and does not advertise a working adapter.
 | Cargo feature | Candidate local contract |
 |---|---|
 | none (default) | Target upstream version metadata only |
-| policy | Quiet-by-default product decision type |
-| projection | Upstream identity references for client views |
+| policy | Quiet-by-default product decision and scoped trigger evaluation |
+| projection | Upstream identity references and surface projection views |
+| service | Thin service facade over `UpstreamAuthority` plus two disposable client adapters (`cli`, `panel`) |
 
-No feature can launch a task, contact an account, configure a model, or
-enable permissions. The crate is marked unpublished until integration is
-verified. No release publishing workflow is enabled.
+No feature can launch a live task, contact an account, configure a model, or
+enable permissions. Acceptance tests use an isolated test-only fixture authority
+and do not connect to CueMesh or persist state. The crate is marked unpublished
+until live integration is verified. No release publishing workflow is enabled.
 
 ## Acceptance before readiness
 

@@ -14,4 +14,5 @@ check:
     vx cargo test --workspace --no-default-features --locked
     vx cargo test -p personal-agent-core --no-default-features --features policy --locked
     vx cargo test -p personal-agent-core --no-default-features --features projection --locked
+    vx cargo test -p personal-agent-core --no-default-features --features service --locked
     vx cargo test --workspace --all-features --locked
