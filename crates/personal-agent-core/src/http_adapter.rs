@@ -723,7 +723,14 @@ impl CueMeshHttpAuthority {
         let bots: Vec<RegisteredBot> = self
             .list_bots()?
             .into_iter()
-            .filter(|b| b.enabled && is_active_status(b.status.as_deref()))
+            .filter(|b| {
+                b.enabled
+                    && is_active_status(b.status.as_deref())
+                    && (required_capability.is_none()
+                        || b.agent_id
+                            .as_deref()
+                            .is_some_and(|aid| agents.iter().any(|a| a.id == aid)))
+            })
             .collect();
         Ok(DiscoveredTargets {
             agents,
@@ -914,6 +921,9 @@ impl CueMeshHttpAuthority {
                 existing.user_task_id.clone_from(&receipt);
             }
         }
+        let resolved_user_task_id = receipt
+            .clone()
+            .or_else(|| hint.as_ref().and_then(|h| h.user_task_id.clone()));
         DelegationRecord {
             refs: UpstreamReferences {
                 goal: hint.as_ref().map(|h| h.goal_id.clone()).unwrap_or_default(),
@@ -922,9 +932,9 @@ impl CueMeshHttpAuthority {
                     .map(|h| h.session_id.clone())
                     .unwrap_or_default(),
                 task: Some(run_id),
-                receipt: receipt.or_else(|| hint.as_ref().and_then(|h| h.user_task_id.clone())),
+                receipt: resolved_user_task_id.clone(),
             },
-            user_task_id: hint.as_ref().and_then(|h| h.user_task_id.clone()),
+            user_task_id: resolved_user_task_id,
             parent_run_id: hint.as_ref().and_then(|h| h.parent_run_id.clone()),
             child_run_id: hint.as_ref().and_then(|h| h.child_run_id.clone()),
             phase,
@@ -943,6 +953,31 @@ impl UpstreamAuthority for CueMeshHttpAuthority {
         &mut self,
         request: &DelegationRequest,
     ) -> Result<DelegationRecord, ServiceError> {
+        if request
+            .parent_run_id
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            return Err(ServiceError::Conflict {
+                reason:
+                    "parent_run_id is not supported by submit_personal_run; use assign_subagent"
+                        .into(),
+            });
+        }
+        if let Some(target_agent_id) = request
+            .target_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            && target_agent_id != self.agent_id
+        {
+            return Err(ServiceError::Conflict {
+                reason: format!(
+                    "target_agent_id `{target_agent_id}` does not match configured personal agent `{}`; use assign_subagent or configure a matching authority",
+                    self.agent_id
+                ),
+            });
+        }
         let base_content = request
             .content
             .as_deref()
@@ -980,7 +1015,7 @@ impl UpstreamAuthority for CueMeshHttpAuthority {
                     .clone()
                     .unwrap_or_else(|| request.session_id.clone()),
                 user_task_id: upstream_receipt.clone(),
-                parent_run_id: request.parent_run_id.clone(),
+                parent_run_id: None,
                 child_run_id: None,
                 idempotency_key: request.idempotency_key.clone(),
                 scope: request.scope.clone(),

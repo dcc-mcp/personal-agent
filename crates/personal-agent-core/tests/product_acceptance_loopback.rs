@@ -290,7 +290,7 @@ fn route(
         guard.events.push(EventEntry {
             seq,
             session_id: "sess-product".into(),
-            run_id: parent_run_id.clone(),
+            run_id: child_id.clone(),
             user_task_id: "ut-1".into(),
             parent_run_id: Some(parent_run_id.clone()),
             child_run_id: Some(child_id.clone()),
@@ -340,7 +340,7 @@ fn route(
         guard.events.push(EventEntry {
             seq,
             session_id: "sess-product".into(),
-            run_id: parent_run_id.clone(),
+            run_id: child_id.to_string(),
             user_task_id: "ut-1".into(),
             parent_run_id: Some(parent_run_id.clone()),
             child_run_id: Some(child_id.to_string()),
@@ -501,6 +501,14 @@ fn full_product_flow_discovery_lineage_single_child_cancel_and_quiet_followup() 
     let primary_agent = &targets.agents[0].id;
     let secondary_agent = &targets.agents[1].id;
 
+    let missing_cap = service
+        .authority()
+        .discover_eligible_targets(Some("nonexistent"))
+        .expect("discovery nonexistent");
+    assert!(missing_cap.agents.is_empty());
+    assert!(missing_cap.runtimes.is_empty());
+    assert!(missing_cap.bots.is_empty());
+
     // 2. User states real goal once with bounded context and explicit intent.
     let goal = Goal {
         id: "goal-brief".into(),
@@ -515,6 +523,36 @@ fn full_product_flow_discovery_lineage_single_child_cancel_and_quiet_followup() 
         requested_scope: "brief.write".into(),
         actionable: true,
     };
+    let mismatched_target = service.handle_goal_trigger(
+        &goal,
+        "sess-product",
+        &trigger,
+        "Draft the weekly engineering digest",
+        None,
+        None,
+        None,
+        Some(primary_agent),
+    );
+    assert!(matches!(
+        mismatched_target,
+        Err(ServiceError::Conflict { .. })
+    ));
+    let unsupported_parent = service.handle_goal_trigger(
+        &goal,
+        "sess-product",
+        &trigger,
+        "Draft the weekly engineering digest",
+        None,
+        None,
+        Some("run-nonexistent-parent"),
+        None,
+    );
+    assert!(matches!(
+        unsupported_parent,
+        Err(ServiceError::Conflict { .. })
+    ));
+    assert_eq!(server.state.lock().unwrap().dispatch_count, 0);
+
     let delegated = service
         .handle_goal_trigger(
             &goal,
@@ -529,7 +567,7 @@ fn full_product_flow_discovery_lineage_single_child_cancel_and_quiet_followup() 
                 summary: Some("Weekly digest".into()),
             }),
             None,
-            Some(primary_agent),
+            Some(ASSISTANT_ID),
         )
         .expect("goal submit");
     let (parent_run_id, user_task_id) = match delegated {
@@ -641,12 +679,48 @@ fn full_product_flow_discovery_lineage_single_child_cancel_and_quiet_followup() 
     // 7. Two independent clients replay via cursor without duplicate dispatch.
     let verified = service.verify(&parent_run_id).expect("verify parent");
     assert_eq!(verified.phase, TaskPhase::Verified);
+    assert_eq!(verified.refs.task.as_deref(), Some(parent_run_id.as_str()));
+    let replayed = service
+        .replay_since_cursor("sess-product", None)
+        .expect("replay events");
+    assert_eq!(replayed.len(), 4);
+    assert!(replayed.iter().all(|e| {
+        e.refs.task.as_deref() != Some(parent_run_id.as_str()) || e.phase != TaskPhase::Cancelled
+    }));
+    let parent_event = replayed
+        .iter()
+        .find(|e| e.refs.task.as_deref() == Some(parent_run_id.as_str()))
+        .expect("parent event present");
+    assert_eq!(parent_event.phase, TaskPhase::Verified);
+    let cancelled_event = replayed
+        .iter()
+        .rev()
+        .find(|e| e.child_run_id.as_deref() == Some(child_one.child_id.as_str()))
+        .expect("child-1 cancel event present");
+    assert_eq!(
+        cancelled_event.refs.task.as_deref(),
+        Some(child_one.child_id.as_str())
+    );
+    assert_eq!(
+        cancelled_event.parent_run_id.as_deref(),
+        Some(parent_run_id.as_str())
+    );
+    assert_eq!(cancelled_event.phase, TaskPhase::Cancelled);
+
     assert_eq!(cli.reconnect(&service, "sess-product").unwrap(), 4);
     assert_eq!(panel.reconnect(&service, "sess-product").unwrap(), 4);
-    assert!(
-        cli.current_projection()
-            .unwrap()
-            .shares_identities_with(panel.current_projection().unwrap())
+    let cli_latest = cli.current_projection().unwrap();
+    let panel_latest = panel.current_projection().unwrap();
+    assert!(cli_latest.shares_identities_with(panel_latest));
+    assert_eq!(
+        cli_latest.refs.task.as_deref(),
+        Some(child_one.child_id.as_str())
     );
+    assert_eq!(cli_latest.phase, TaskPhase::Cancelled);
+    let c1_after = children_after
+        .iter()
+        .find(|c| c.child_id == child_one.child_id)
+        .expect("cancelled child present");
+    assert_eq!(c1_after.status.as_deref(), Some("cancelled"));
     assert_eq!(server.state.lock().unwrap().dispatch_count, 1);
 }

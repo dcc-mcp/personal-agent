@@ -1096,3 +1096,22 @@ fn plain_text_error_status_and_malformed_wire_responses() {
         Err(ServiceError::Transport { .. })
     ));
 }
+
+#[test]
+fn verify_result_resolves_user_task_id_from_upstream_response() {
+    let server = SimServer::start(true);
+    let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &server.base_url,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .expect("adapter");
+    let receipt = authority
+        .submit_personal_run("Direct personal run", "idem-direct-ut", None, None)
+        .expect("submit");
+    let mut service = PersonalAgentService::new(authority);
+    let verified = service.verify(&receipt.run_id).expect("verify");
+    assert_eq!(verified.phase, TaskPhase::Verified);
+    assert_eq!(verified.refs.receipt.as_deref(), Some("ut-1"));
+    assert_eq!(verified.user_task_id.as_deref(), Some("ut-1"));
+}
