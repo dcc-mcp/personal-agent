@@ -473,6 +473,21 @@ fn second_surface_revision_or_pause_blocks_stale_followup_while_preserving_histo
     );
     assert_eq!(service.authority().dispatch_count, 1);
 
+    // While revision 2 is still active, callbacks referencing the historical
+    // revision-1 task must not create a new receipt or notification under
+    // either expected revision 1 or expected revision 2.
+    let active_r2_old_expected = service
+        .authority_mut()
+        .verify_for_revision(&hist_task, 1, "active-r2-old-expected")
+        .expect("active r2 rejects old expected rev");
+    assert!(active_r2_old_expected.is_none());
+    let active_r2_mismatched_task = service
+        .authority_mut()
+        .verify_for_revision(&hist_task, 2, "active-r2-mismatched-task")
+        .expect("active r2 rejects r1 task under r2");
+    assert!(active_r2_mismatched_task.is_none());
+    assert_eq!(service.authority().notifications.len(), 1);
+
     // Pause goal from second surface: late revision-2 trigger/result must not dispatch or notify.
     let paused_r3 = service.authority_mut().pause_goal_from_surface();
     assert!(!paused_r3.goal.active);
@@ -487,8 +502,8 @@ fn second_surface_revision_or_pause_blocks_stale_followup_while_preserving_histo
     );
     let late_notif = service
         .authority_mut()
-        .verify_for_revision(&hist_task, 2, "stale-late-key")
-        .expect("late callback ignored");
+        .verify_for_revision(&hist_task, 3, "paused-late-key")
+        .expect("paused callback ignored");
     assert!(late_notif.is_none());
     assert_eq!(service.authority().notifications.len(), 1);
     assert_eq!(service.authority().dispatch_count, 1);
@@ -501,4 +516,239 @@ fn second_surface_revision_or_pause_blocks_stale_followup_while_preserving_histo
     assert!(cli_view.shares_identities_with(panel_view));
     assert_eq!(cli_view.phase, TaskPhase::Verified);
     assert_eq!(cli_view.refs.receipt.as_deref(), Some("rcpt-task-1"));
+}
+
+#[cfg(feature = "http-adapter")]
+mod http_adapter_dedup {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    use personal_agent_core::http_adapter::{CueMeshHttpAuthority, HttpAdapterConfig};
+    use personal_agent_core::policy::{
+        Goal, ReleaseWatchEvidence, RevisionedGoal, RevisionedTrigger, Trigger,
+    };
+    use personal_agent_core::service::{PersonalAgentService, TriggerResult};
+
+    #[derive(Default)]
+    struct ServerState {
+        by_idem: BTreeMap<String, String>,
+        seen_keys: Vec<String>,
+        dispatch_count: u64,
+    }
+
+    struct MiniServer {
+        base_url: String,
+        state: Arc<Mutex<ServerState>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MiniServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let addr = listener.local_addr().expect("addr");
+            let state = Arc::new(Mutex::new(ServerState::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let s = Arc::clone(&state);
+            let f = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                while !f.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            handle_conn(&mut stream, &s);
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                state,
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for MiniServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<ServerState>>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let header_end = loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos;
+                    }
+                }
+                Err(_) => return,
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let mut idem_key = String::new();
+        let mut content_len = 0usize;
+        for line in head.split("\r\n").skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "idempotency-key" => idem_key = v.trim().to_string(),
+                    "content-length" => content_len = v.trim().parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
+        }
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_len {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&tmp[..n]),
+                Err(_) => break,
+            }
+        }
+
+        let mut guard = state.lock().expect("lock");
+        guard.seen_keys.push(idem_key.clone());
+        let run_id = if let Some(existing) = guard.by_idem.get(&idem_key) {
+            existing.clone()
+        } else {
+            guard.dispatch_count += 1;
+            let id = format!("run-{}", guard.dispatch_count);
+            guard.by_idem.insert(idem_key, id.clone());
+            id
+        };
+        let resp_body = format!(
+            r#"{{"id":"{run_id}","run_id":"{run_id}","user_task_id":"ut-1","session_id":"sess-http","status":"running"}}"#
+        );
+        let resp = format!(
+            "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+            resp_body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
+
+    #[test]
+    fn http_authority_collapses_equivalent_completed_wakes_and_preserves_non_evidence_key() {
+        let server = MiniServer::start();
+        let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+            &server.base_url,
+            "assistant-configured",
+            "tok-test",
+        ))
+        .expect("adapter");
+        let mut service = PersonalAgentService::new(authority);
+
+        let goal = RevisionedGoal {
+            goal: Goal {
+                id: "goal-rw-http".into(),
+                scope: "release.watch".into(),
+                active: true,
+                allow_proactive: true,
+            },
+            revision: 1,
+        };
+
+        let wake_one = RevisionedTrigger {
+            trigger: Trigger {
+                id: "wake-http-1".into(),
+                goal_id: "goal-rw-http".into(),
+                idempotency_key: "caller-key-1".into(),
+                requested_scope: "release.watch".into(),
+                actionable: true,
+            },
+            target_revision: 1,
+            evidence: Some(ReleaseWatchEvidence {
+                release_ref: "dcc-mcp/example@v0.2.0".into(),
+                workflow_green: true,
+                tag_present: true,
+                github_wheel_verified: true,
+                registry_listed: true,
+            }),
+        };
+        // Distinct wake ID, distinct caller key, and flipped irrelevant flags.
+        let wake_two = RevisionedTrigger {
+            trigger: Trigger {
+                id: "wake-http-2".into(),
+                goal_id: "goal-rw-http".into(),
+                idempotency_key: "caller-key-2".into(),
+                requested_scope: "release.watch".into(),
+                actionable: true,
+            },
+            target_revision: 1,
+            evidence: Some(ReleaseWatchEvidence {
+                release_ref: "dcc-mcp/example@v0.2.0".into(),
+                workflow_green: false,
+                tag_present: false,
+                github_wheel_verified: true,
+                registry_listed: true,
+            }),
+        };
+
+        let run_one = match service
+            .handle_revisioned_trigger(&goal, "sess-http", &wake_one, Some("Verify release"))
+            .expect("wake 1")
+        {
+            TriggerResult::Delegated { record, .. } => record.refs.task.expect("run id 1"),
+            other => panic!("expected delegation, got {other:?}"),
+        };
+        let run_two = match service
+            .handle_revisioned_trigger(&goal, "sess-http", &wake_two, Some("Verify release"))
+            .expect("wake 2")
+        {
+            TriggerResult::Delegated { record, .. } => record.refs.task.expect("run id 2"),
+            other => panic!("expected delegation, got {other:?}"),
+        };
+
+        assert_eq!(run_one, run_two);
+        {
+            let st = server.state.lock().unwrap();
+            assert_eq!(st.dispatch_count, 1);
+            assert_eq!(st.seen_keys.len(), 2);
+            assert_eq!(st.seen_keys[0], st.seen_keys[1]);
+            assert_eq!(
+                st.seen_keys[0],
+                "goal-rw-http:r1:dcc-mcp/example@v0.2.0|wheel=1|reg=1"
+            );
+        }
+
+        // Non-evidence triggers must preserve the caller's original idempotency key.
+        let plain = RevisionedTrigger {
+            trigger: Trigger {
+                id: "wake-plain".into(),
+                goal_id: "goal-rw-http".into(),
+                idempotency_key: "caller-plain-key".into(),
+                requested_scope: "release.watch".into(),
+                actionable: true,
+            },
+            target_revision: 1,
+            evidence: None,
+        };
+        service
+            .handle_revisioned_trigger(&goal, "sess-http", &plain, Some("Manual check"))
+            .expect("plain trigger");
+        let st = server.state.lock().unwrap();
+        assert_eq!(
+            st.seen_keys.last().map(String::as_str),
+            Some("caller-plain-key")
+        );
+        assert_eq!(st.dispatch_count, 2);
+    }
 }

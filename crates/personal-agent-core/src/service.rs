@@ -172,6 +172,12 @@ impl<A: UpstreamAuthority> PersonalAgentService<A> {
     /// Stale revisions and incomplete release evidence return
     /// `TriggerResult::NoAction` without forwarding upstream, even if the
     /// caller marked `trigger.actionable = true`.
+    ///
+    /// When evidence is present and complete, the stable scoped semantic
+    /// evidence key (goal ID, goal revision, and pinned artifact/registry
+    /// identity) is forwarded as `DelegationRequest.idempotency_key` so real
+    /// upstream HTTP authorities collapse equivalent wakes. Non-evidence
+    /// triggers preserve the caller's original `idempotency_key`.
     pub fn handle_revisioned_trigger(
         &mut self,
         goal: &RevisionedGoal,
@@ -191,11 +197,14 @@ impl<A: UpstreamAuthority> PersonalAgentService<A> {
         }
 
         let semantic_key = policy::semantic_evidence_key(goal, trigger);
+        let idempotency_key = semantic_key
+            .clone()
+            .unwrap_or_else(|| trigger.trigger.idempotency_key.clone());
         let request = DelegationRequest {
             goal_id: goal.goal.id.clone(),
             session_id: session_id.to_string(),
             trigger_id: trigger.trigger.id.clone(),
-            idempotency_key: trigger.trigger.idempotency_key.clone(),
+            idempotency_key,
             scope: trigger.trigger.requested_scope.clone(),
             content: content.map(str::to_string),
             context: semantic_key,

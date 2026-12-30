@@ -52,17 +52,25 @@ impl ReleaseWatchEvidence {
         !self.release_ref.trim().is_empty() && self.github_wheel_verified && self.registry_listed
     }
 
-    /// Deterministic semantic key shared across distinct wake IDs carrying the
-    /// exact same evidence state for a release reference.
+    /// Deterministic semantic key shared across distinct wake IDs carrying
+    /// equivalent evidence for a release reference.
+    ///
+    /// For completed evidence (verified wheel artifact + registry listing),
+    /// irrelevant `workflow_green` / `tag_present` flag churn is excluded so
+    /// duplicate wakes collapse to one stable upstream idempotency identifier.
     pub fn semantic_key(&self) -> String {
-        format!(
-            "{}|wf={}|tag={}|wheel={}|reg={}",
-            self.release_ref.trim(),
-            u8::from(self.workflow_green),
-            u8::from(self.tag_present),
-            u8::from(self.github_wheel_verified),
-            u8::from(self.registry_listed),
-        )
+        if self.is_complete() {
+            format!("{}|wheel=1|reg=1", self.release_ref.trim())
+        } else {
+            format!(
+                "{}|wf={}|tag={}|wheel={}|reg={}",
+                self.release_ref.trim(),
+                u8::from(self.workflow_green),
+                u8::from(self.tag_present),
+                u8::from(self.github_wheel_verified),
+                u8::from(self.registry_listed),
+            )
+        }
     }
 }
 
@@ -371,5 +379,36 @@ mod tests {
         let ok_out = evaluate_revisioned(&active_r2, &current);
         assert_eq!(ok_out.decision, Decision::ProposeDelegation);
         assert_eq!(ok_out.reason, "scoped_policy_match");
+
+        // Completed evidence key ignores workflow_green / tag_present churn.
+        let mut flipped_flags = ReleaseWatchEvidence {
+            release_ref: "dcc-mcp/pkg@v0.1.0".into(),
+            workflow_green: false,
+            tag_present: false,
+            github_wheel_verified: true,
+            registry_listed: true,
+        };
+        let baseline_key = super::semantic_evidence_key(&active_r2, &current);
+        let flipped_key = super::semantic_evidence_key(
+            &active_r2,
+            &RevisionedTrigger {
+                trigger: base_trigger(),
+                target_revision: 2,
+                evidence: Some(flipped_flags.clone()),
+            },
+        );
+        assert_eq!(baseline_key, flipped_key);
+        flipped_flags.release_ref = "dcc-mcp/pkg@v0.2.0".into();
+        assert_ne!(
+            baseline_key,
+            super::semantic_evidence_key(
+                &active_r2,
+                &RevisionedTrigger {
+                    trigger: base_trigger(),
+                    target_revision: 2,
+                    evidence: Some(flipped_flags),
+                },
+            )
+        );
     }
 }
