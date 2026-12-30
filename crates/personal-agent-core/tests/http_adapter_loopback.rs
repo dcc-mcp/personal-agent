@@ -14,8 +14,8 @@ use std::thread;
 
 use personal_agent_core::adapters::{CliClientAdapter, PanelClientAdapter, SurfaceClient};
 use personal_agent_core::http_adapter::{
-    CueMeshHttpAuthority, HttpAdapterConfig, NotificationMode, ScheduleRequest, UserTaskHint,
-    UserTaskIntent,
+    ControlReceipt, CueMeshHttpAuthority, HttpAdapterConfig, NotificationMode, ScheduleRequest,
+    UserTaskHint, UserTaskIntent,
 };
 use personal_agent_core::policy::{Decision, Goal, Trigger};
 use personal_agent_core::projection::TaskPhase;
@@ -33,6 +33,15 @@ struct SimRun {
     silent: bool,
 }
 
+#[derive(Clone)]
+struct SimEvent {
+    seq: u64,
+    session_id: String,
+    run_id: String,
+    status: String,
+    is_lifecycle: bool,
+}
+
 #[derive(Default)]
 struct SimState {
     next_run: u64,
@@ -41,11 +50,22 @@ struct SimState {
     by_idempotency: BTreeMap<String, String>,
     runs: BTreeMap<String, SimRun>,
     task_status: BTreeMap<String, String>,
-    events: Vec<(u64, String, String, String)>, // (seq, session_id, run_id, status)
+    events: Vec<SimEvent>,
+    events_page_size: usize,
+    omit_user_task_on_get_run: bool,
+    steer_mode: SteerMode,
     inbox_items: Vec<String>,
     schedules: BTreeMap<String, bool>,
     steer_supported: bool,
     requests_seen: usize,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum SteerMode {
+    #[default]
+    Stopped,
+    Refused,
+    CancelRequested,
 }
 
 struct SimServer {
@@ -237,7 +257,6 @@ fn route(
         };
 
         guard.next_run += 1;
-        guard.next_seq += 1;
         let run_id = format!("run-{}", guard.next_run);
         let session_id = "sess-loopback".to_string();
         let silent = json_field(body, "notification") == Some("silent");
@@ -255,9 +274,14 @@ fn route(
             .task_status
             .insert(user_task_id.clone(), status.clone());
         let seq = guard.next_seq;
-        guard
-            .events
-            .push((seq, session_id.clone(), run_id.clone(), status.clone()));
+        guard.next_seq += 1;
+        guard.events.push(SimEvent {
+            seq,
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            status: status.clone(),
+            is_lifecycle: true,
+        });
         if !silent {
             guard.inbox_items.push(run_id.clone());
         }
@@ -280,22 +304,62 @@ fn route(
         let run_id = path
             .trim_start_matches(&format!("{runs_prefix}/"))
             .trim_end_matches("/steer");
+        let steer_mode = guard.steer_mode;
         let Some(run) = guard.runs.get_mut(run_id) else {
             return (404, r#"{"error":"run not found"}"#.into());
         };
-        run.status = "cancelled".into();
-        let ut = run.user_task_id.clone();
-        let sess = run.session_id.clone();
-        guard.task_status.insert(ut, "cancelled".into());
-        guard.next_seq += 1;
-        let seq = guard.next_seq;
-        guard
-            .events
-            .push((seq, sess, run_id.to_string(), "cancelled".into()));
-        return (
-            202,
-            r#"{"outcome":"stopped","cancelled_previous":true,"control":"stop"}"#.into(),
-        );
+        match steer_mode {
+            SteerMode::Refused => {
+                return (
+                    202,
+                    format!(
+                        r#"{{"outcome":"refused","cancelled_previous":false,"control":{{"action":"stop","status":"refused","run_id":"{run_id}","reason":"run already terminal"}}}}"#
+                    ),
+                );
+            }
+            SteerMode::CancelRequested => {
+                run.status = "cancel_requested".into();
+                let ut = run.user_task_id.clone();
+                let sess = run.session_id.clone();
+                guard.task_status.insert(ut, "cancel_requested".into());
+                let seq = guard.next_seq;
+                guard.next_seq += 1;
+                guard.events.push(SimEvent {
+                    seq,
+                    session_id: sess,
+                    run_id: run_id.to_string(),
+                    status: "cancel_requested".into(),
+                    is_lifecycle: true,
+                });
+                return (
+                    202,
+                    format!(
+                        r#"{{"outcome":"accepted","cancelled_previous":false,"control":{{"action":"stop","status":"cancel_requested","run_id":"{run_id}"}}}}"#
+                    ),
+                );
+            }
+            SteerMode::Stopped => {
+                run.status = "cancelled".into();
+                let ut = run.user_task_id.clone();
+                let sess = run.session_id.clone();
+                guard.task_status.insert(ut, "cancelled".into());
+                let seq = guard.next_seq;
+                guard.next_seq += 1;
+                guard.events.push(SimEvent {
+                    seq,
+                    session_id: sess,
+                    run_id: run_id.to_string(),
+                    status: "cancelled".into(),
+                    is_lifecycle: true,
+                });
+                return (
+                    202,
+                    format!(
+                        r#"{{"outcome":"stopped","cancelled_previous":true,"control":{{"action":"stop","status":"cancelled","run_id":"{run_id}"}}}}"#
+                    ),
+                );
+            }
+        }
     }
 
     if method == "POST" && path.starts_with("/api/v1/runs/") && path.ends_with("/cancel") {
@@ -309,11 +373,15 @@ fn route(
         let ut = run.user_task_id.clone();
         let sess = run.session_id.clone();
         guard.task_status.insert(ut.clone(), "cancelled".into());
-        guard.next_seq += 1;
         let seq = guard.next_seq;
-        guard
-            .events
-            .push((seq, sess, run_id.to_string(), "cancelled".into()));
+        guard.next_seq += 1;
+        guard.events.push(SimEvent {
+            seq,
+            session_id: sess,
+            run_id: run_id.to_string(),
+            status: "cancelled".into(),
+            is_lifecycle: true,
+        });
         return (
             200,
             format!(r#"{{"id":"{run_id}","user_task_id":"{ut}","status":"cancelled"}}"#),
@@ -322,6 +390,7 @@ fn route(
 
     if method == "GET" && path.starts_with("/api/v1/runs/") {
         let run_id = path.trim_start_matches("/api/v1/runs/");
+        let omit_ut = guard.omit_user_task_on_get_run;
         let Some(run) = guard.runs.get_mut(run_id) else {
             return (404, r#"{"error":"run not found"}"#.into());
         };
@@ -331,16 +400,29 @@ fn route(
             let sess = run.session_id.clone();
             let silent = run.silent;
             guard.task_status.insert(ut, "completed".into());
-            guard.next_seq += 1;
             let seq = guard.next_seq;
-            guard
-                .events
-                .push((seq, sess, run_id.to_string(), "completed".into()));
+            guard.next_seq += 1;
+            guard.events.push(SimEvent {
+                seq,
+                session_id: sess,
+                run_id: run_id.to_string(),
+                status: "completed".into(),
+                is_lifecycle: true,
+            });
             if silent {
                 // Silent successful completion must never add an inbox item.
             }
         }
         let run = guard.runs.get(run_id).unwrap();
+        if omit_ut {
+            return (
+                200,
+                format!(
+                    r#"{{"id":"{}","session_id":"{}","status":"{}"}}"#,
+                    run.run_id, run.session_id, run.status
+                ),
+            );
+        }
         return (
             200,
             format!(
@@ -365,26 +447,57 @@ fn route(
         let session_id = path
             .trim_start_matches("/api/v1/sessions/")
             .trim_end_matches("/events.json");
-        let after: u64 = query
+        let after: i64 = query
             .strip_prefix("after=")
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        let items: Vec<String> = guard
+            .unwrap_or(-1);
+        let page_size = if guard.events_page_size > 0 {
+            guard.events_page_size
+        } else {
+            128
+        };
+        let matching: Vec<SimEvent> = guard
             .events
             .iter()
-            .filter(|(seq, sess, _, _)| sess == session_id && *seq > after)
-            .map(|(seq, _, run_id, status)| {
-                let ut = guard
-                    .runs
-                    .get(run_id)
-                    .map(|r| r.user_task_id.as_str())
-                    .unwrap_or("");
-                format!(
-                    r#"{{"seq":{seq},"run_id":"{run_id}","user_task_id":"{ut}","status":"{status}"}}"#
-                )
+            .filter(|ev| ev.session_id == session_id && (ev.seq as i64) > after)
+            .cloned()
+            .collect();
+        let has_more = matching.len() > page_size;
+        let page = &matching[..matching.len().min(page_size)];
+        let next_after = if has_more {
+            page.last().map(|ev| ev.seq as i64)
+        } else {
+            None
+        };
+        let items: Vec<String> = page
+            .iter()
+            .map(|ev| {
+                if ev.is_lifecycle {
+                    let ut = guard
+                        .runs
+                        .get(&ev.run_id)
+                        .map(|r| r.user_task_id.as_str())
+                        .unwrap_or("");
+                    format!(
+                        r#"{{"id":"evt-{}","seq":{},"type":"run.{}","data":{{"run_id":"{}","user_task_id":"{}","status":"{}"}}}}"#,
+                        ev.seq, ev.seq, ev.status, ev.run_id, ut, ev.status
+                    )
+                } else {
+                    format!(
+                        r#"{{"id":"evt-{}","seq":{},"type":"note","data":{{"text":"heartbeat"}}}}"#,
+                        ev.seq, ev.seq
+                    )
+                }
             })
             .collect();
-        return (200, format!(r#"{{"events":[{}]}}"#, items.join(",")));
+        let next_field = match next_after {
+            Some(next) => format!(r#","next_after":{next}"#),
+            None => String::new(),
+        };
+        return (
+            200,
+            format!(r#"{{"events":[{}]{next_field}}}"#, items.join(",")),
+        );
     }
 
     if method == "GET" && path == "/api/v1/inbox" {
@@ -406,7 +519,7 @@ fn route(
 
     if method == "GET" && path == format!("/api/v1/personal/{AGENT_ID}/timeline") {
         let items: Vec<String> = guard.runs.keys().map(|id| format!(r#""{id}""#)).collect();
-        return (200, format!(r#"{{"items":[{}]}}"#, items.join(",")));
+        return (200, format!(r#"{{"messages":[{}]}}"#, items.join(",")));
     }
 
     (404, r#"{"error":"route not found"}"#.into())
@@ -598,7 +711,15 @@ fn steer_stop_receipt_and_cancel_fallback() {
         .expect("steer stop");
     assert_eq!(receipt.outcome.as_deref(), Some("stopped"));
     assert_eq!(receipt.cancelled_previous, Some(true));
-    assert_eq!(receipt.control.as_deref(), Some("stop"));
+    assert_eq!(
+        receipt.control,
+        Some(ControlReceipt {
+            action: Some("stop".into()),
+            status: Some("cancelled".into()),
+            run_id: Some(run.run_id.clone()),
+            reason: None,
+        })
+    );
 
     // Fallback when steer endpoint returns 404.
     let fallback_server = SimServer::start(false);
@@ -670,4 +791,278 @@ fn silent_notification_quiet_policy_and_disabled_schedule() {
         server.state.lock().unwrap().schedules.get("paused-check"),
         Some(&false)
     );
+}
+
+#[test]
+fn debug_redacts_bearer_token_and_rejects_control_characters() {
+    let secret = "super-secret-token-value";
+    let config = HttpAdapterConfig::loopback("http://127.0.0.1:9999", AGENT_ID, secret);
+    assert!(!format!("{config:?}").contains(secret));
+
+    let mut authority = CueMeshHttpAuthority::new(config).expect("valid config");
+    assert!(!format!("{authority:?}").contains(secret));
+    let service = PersonalAgentService::new(authority.clone());
+    assert!(!format!("{service:?}").contains(secret));
+
+    assert!(
+        authority
+            .set_bearer_token("bad\r\nX-Injected: yes")
+            .is_err()
+    );
+    assert!(
+        CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+            "http://127.0.0.1:9999/api\r\nX-Bad: 1",
+            AGENT_ID,
+            VALID_TOKEN,
+        ))
+        .is_err()
+    );
+    assert!(
+        authority
+            .submit_personal_run("hello", "k\r\nX-Injected: yes", None, None)
+            .is_err()
+    );
+}
+
+#[test]
+fn steer_refused_and_cancel_requested_are_not_terminal_cancelled() {
+    let refused_server = SimServer::start(true);
+    refused_server.state.lock().unwrap().steer_mode = SteerMode::Refused;
+    let refused_auth = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &refused_server.base_url,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .expect("adapter");
+    let mut refused_svc = PersonalAgentService::new(refused_auth);
+    let delegated = refused_svc
+        .handle_trigger(
+            &fixture_goal(),
+            "sess-loopback",
+            &fixture_trigger("idem-ref"),
+        )
+        .expect("delegate");
+    let task_id = match delegated {
+        TriggerResult::Delegated { record, .. } => record.refs.task.unwrap(),
+        other => panic!("expected delegation, got {other:?}"),
+    };
+    let err = refused_svc
+        .cancel(&task_id)
+        .expect_err("refused must not succeed as cancelled");
+    assert!(matches!(err, ServiceError::Conflict { .. }));
+
+    let pending_server = SimServer::start(true);
+    pending_server.state.lock().unwrap().steer_mode = SteerMode::CancelRequested;
+    let pending_auth = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &pending_server.base_url,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .expect("adapter");
+    let mut pending_svc = PersonalAgentService::new(pending_auth);
+    let delegated = pending_svc
+        .handle_trigger(
+            &fixture_goal(),
+            "sess-loopback",
+            &fixture_trigger("idem-pend"),
+        )
+        .expect("delegate");
+    let task_id = match delegated {
+        TriggerResult::Delegated { record, .. } => record.refs.task.unwrap(),
+        other => panic!("expected delegation, got {other:?}"),
+    };
+    let record = pending_svc.cancel(&task_id).expect("pending cancel");
+    assert_eq!(record.phase, TaskPhase::Delegated);
+}
+
+#[test]
+fn verify_preserves_receipt_when_run_response_omits_user_task_id() {
+    let server = SimServer::start(true);
+    server.state.lock().unwrap().omit_user_task_on_get_run = true;
+    let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &server.base_url,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .expect("adapter");
+    let mut service = PersonalAgentService::new(authority);
+
+    let delegated = service
+        .handle_trigger(
+            &fixture_goal(),
+            "sess-loopback",
+            &fixture_trigger("idem-keep-ut"),
+        )
+        .expect("delegate");
+    let task_id = match delegated {
+        TriggerResult::Delegated { record, .. } => {
+            assert_eq!(record.refs.receipt.as_deref(), Some("ut-1"));
+            record.refs.task.unwrap()
+        }
+        other => panic!("expected delegation, got {other:?}"),
+    };
+
+    let verified = service.verify(&task_id).expect("verify");
+    assert_eq!(verified.phase, TaskPhase::Verified);
+    assert_eq!(verified.refs.receipt.as_deref(), Some("ut-1"));
+}
+
+#[test]
+fn session_events_follow_next_after_and_include_seq_zero() {
+    let server = SimServer::start(true);
+    {
+        let mut st = server.state.lock().unwrap();
+        st.events_page_size = 1;
+        st.events.push(SimEvent {
+            seq: 0,
+            session_id: "sess-paged".into(),
+            run_id: "run-p1".into(),
+            status: "queued".into(),
+            is_lifecycle: true,
+        });
+        st.events.push(SimEvent {
+            seq: 1,
+            session_id: "sess-paged".into(),
+            run_id: String::new(),
+            status: String::new(),
+            is_lifecycle: false,
+        });
+        st.events.push(SimEvent {
+            seq: 2,
+            session_id: "sess-paged".into(),
+            run_id: "run-p1".into(),
+            status: "completed".into(),
+            is_lifecycle: true,
+        });
+    }
+
+    let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &server.base_url,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .expect("adapter");
+    let service = PersonalAgentService::new(authority);
+    let snap = service.sync_session("sess-paged").expect("snapshot");
+    assert_eq!(snap.latest_seq, 2);
+    assert_eq!(snap.records.len(), 2);
+    assert_eq!(snap.records[0].seq, 0);
+    assert_eq!(snap.records[0].refs.task.as_deref(), Some("run-p1"));
+    assert_eq!(snap.records[1].seq, 2);
+    assert_eq!(snap.records[1].phase, TaskPhase::Verified);
+
+    let mut cli = CliClientAdapter::new();
+    assert_eq!(cli.reconnect(&service, "sess-paged").unwrap(), 2);
+    assert_eq!(cli.last_seq(), 2);
+    assert_eq!(cli.current_projection().unwrap().phase, TaskPhase::Verified);
+}
+
+fn spawn_raw_response(raw: &'static [u8]) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind raw server");
+    let addr = listener.local_addr().expect("local addr");
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(raw);
+            let _ = stream.flush();
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn plain_text_error_status_and_malformed_wire_responses() {
+    let url_401 = spawn_raw_response(
+        b"HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nbad token",
+    );
+    let auth_401 =
+        CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(&url_401, AGENT_ID, VALID_TOKEN))
+            .unwrap();
+    assert!(matches!(
+        auth_401.get_run("r1"),
+        Err(ServiceError::Unauthorized { .. })
+    ));
+
+    let url_404 = spawn_raw_response(
+        b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nnot found",
+    );
+    let auth_404 =
+        CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(&url_404, AGENT_ID, VALID_TOKEN))
+            .unwrap();
+    assert!(matches!(
+        auth_404.get_run("r1"),
+        Err(ServiceError::TaskNotFound { .. })
+    ));
+
+    let url_trunc = spawn_raw_response(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{}");
+    let auth_trunc = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &url_trunc,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .unwrap();
+    assert!(matches!(
+        auth_trunc.get_run("r1"),
+        Err(ServiceError::Transport { .. })
+    ));
+
+    let url_bad_chunk = spawn_raw_response(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}XX0\r\n\r\n",
+    );
+    let auth_bad_chunk = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &url_bad_chunk,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .unwrap();
+    assert!(matches!(
+        auth_bad_chunk.get_run("r1"),
+        Err(ServiceError::Transport { .. })
+    ));
+
+    let url_no_final_crlf =
+        spawn_raw_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n");
+    let auth_no_final_crlf = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &url_no_final_crlf,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .unwrap();
+    assert!(matches!(
+        auth_no_final_crlf.get_run("r1"),
+        Err(ServiceError::Transport { .. })
+    ));
+
+    let url_overflow_chunk = spawn_raw_response(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nab\r\n0\r\n\r\n",
+    );
+    let auth_overflow_chunk = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &url_overflow_chunk,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .unwrap();
+    assert!(matches!(
+        auth_overflow_chunk.get_run("r1"),
+        Err(ServiceError::Transport { .. })
+    ));
+
+    let mut deep = "[".repeat(128);
+    deep.push_str(&"]".repeat(128));
+    let raw_deep = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{deep}",
+        deep.len()
+    );
+    let url_deep = spawn_raw_response(Box::leak(raw_deep.into_boxed_str()).as_bytes());
+    let auth_deep = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &url_deep,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .unwrap();
+    assert!(matches!(
+        auth_deep.get_run("r1"),
+        Err(ServiceError::Transport { .. })
+    ));
 }

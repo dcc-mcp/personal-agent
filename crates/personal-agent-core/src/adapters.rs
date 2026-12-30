@@ -27,6 +27,7 @@ pub trait SurfaceClient {
 struct AdapterState {
     surface: &'static str,
     connected: bool,
+    has_observed: bool,
     last_seq: u64,
     updates: Vec<SurfaceProjection>,
 }
@@ -36,15 +37,17 @@ impl AdapterState {
         Self {
             surface,
             connected: true,
+            has_observed: false,
             last_seq: 0,
             updates: Vec::new(),
         }
     }
 
     fn apply(&mut self, record: &DelegationRecord) {
-        if record.seq <= self.last_seq {
+        if self.has_observed && record.seq <= self.last_seq {
             return;
         }
+        self.has_observed = true;
         self.last_seq = record.seq;
         self.updates.push(SurfaceProjection {
             surface: self.surface.into(),
@@ -59,7 +62,8 @@ impl AdapterState {
         service: &PersonalAgentService<A>,
         session_id: &str,
     ) -> Result<usize, ServiceError> {
-        let records = service.replay_since(session_id, self.last_seq)?;
+        let cursor = self.has_observed.then_some(self.last_seq);
+        let records = service.replay_since_cursor(session_id, cursor)?;
         let count = records.len();
         for record in &records {
             self.apply(record);

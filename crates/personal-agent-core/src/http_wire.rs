@@ -35,6 +35,17 @@ impl JsonValue {
         }
     }
 
+    pub(crate) fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Number(n)
+                if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 =>
+            {
+                Some(*n as i64)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Number(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
@@ -129,6 +140,8 @@ fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 pub(crate) fn parse_json(input: &str) -> Result<JsonValue, String> {
     let mut parser = JsonParser::new(input);
     parser.skip_ws();
@@ -143,6 +156,7 @@ pub(crate) fn parse_json(input: &str) -> Result<JsonValue, String> {
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -150,6 +164,7 @@ impl<'a> JsonParser<'a> {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -170,6 +185,11 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nesting depth exceeded maximum of {MAX_JSON_DEPTH}"
+            ));
+        }
         self.skip_ws();
         match self.peek() {
             Some(b'n') => {
@@ -294,48 +314,58 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
-        self.next();
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
+        self.depth += 1;
+        let result = (|| {
             self.next();
-            return Ok(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value()?);
             self.skip_ws();
-            match self.next() {
-                Some(b',') => continue,
-                Some(b']') => return Ok(JsonValue::Array(items)),
-                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+            let mut items = Vec::new();
+            if self.peek() == Some(b']') {
+                self.next();
+                return Ok(JsonValue::Array(items));
             }
-        }
+            loop {
+                items.push(self.parse_value()?);
+                self.skip_ws();
+                match self.next() {
+                    Some(b',') => continue,
+                    Some(b']') => return Ok(JsonValue::Array(items)),
+                    _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+                }
+            }
+        })();
+        self.depth -= 1;
+        result
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
-        self.next();
-        self.skip_ws();
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
+        self.depth += 1;
+        let result = (|| {
             self.next();
-            return Ok(JsonValue::Object(map));
-        }
-        loop {
             self.skip_ws();
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.next() != Some(b':') {
-                return Err(format!("expected ':' at offset {}", self.pos));
+            let mut map = BTreeMap::new();
+            if self.peek() == Some(b'}') {
+                self.next();
+                return Ok(JsonValue::Object(map));
             }
-            let value = self.parse_value()?;
-            map.insert(key, value);
-            self.skip_ws();
-            match self.next() {
-                Some(b',') => continue,
-                Some(b'}') => return Ok(JsonValue::Object(map)),
-                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.next() != Some(b':') {
+                    return Err(format!("expected ':' at offset {}", self.pos));
+                }
+                let value = self.parse_value()?;
+                map.insert(key, value);
+                self.skip_ws();
+                match self.next() {
+                    Some(b',') => continue,
+                    Some(b'}') => return Ok(JsonValue::Object(map)),
+                    _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+                }
             }
-        }
+        })();
+        self.depth -= 1;
+        result
     }
 
     fn parse_number(&mut self) -> Result<JsonValue, String> {
@@ -409,6 +439,7 @@ impl LoopbackEndpoint {
                 ),
             });
         }
+        validate_request_target("base_path", &base_path)?;
 
         let host_header = if host.contains(':') {
             format!("[{host}]:{port}")
@@ -444,6 +475,27 @@ pub(crate) struct HttpResponse {
     pub(crate) body: Vec<u8>,
 }
 
+pub(crate) fn validate_header_value(field: &'static str, value: &str) -> Result<(), ServiceError> {
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ServiceError::Transport {
+            reason: format!("field `{field}` contains disallowed control characters"),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_request_target(
+    field: &'static str,
+    value: &str,
+) -> Result<(), ServiceError> {
+    if value.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(ServiceError::Transport {
+            reason: format!("field `{field}` contains disallowed whitespace or control characters"),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn send_request(
     endpoint: &LoopbackEndpoint,
     method: &str,
@@ -453,24 +505,51 @@ pub(crate) fn send_request(
     json_body: Option<&str>,
     timeout: Duration,
 ) -> Result<HttpResponse, ServiceError> {
-    let addr = (endpoint.host.as_str(), endpoint.port)
+    validate_request_target("method", method)?;
+    let full_path = format!("{}{}", endpoint.base_path, path_and_query);
+    validate_request_target("request_target", &full_path)?;
+    validate_header_value("bearer_token", bearer_token)?;
+    if let Some(key) = idempotency_key {
+        validate_header_value("idempotency_key", key)?;
+    }
+
+    let addrs: Vec<_> = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
         .map_err(|err| ServiceError::Transport {
             reason: format!("failed to resolve loopback address: {err}"),
         })?
-        .next()
-        .ok_or_else(|| ServiceError::Transport {
-            reason: "no socket address resolved for loopback host".into(),
-        })?;
+        .filter(|addr| addr.ip().is_loopback())
+        .collect();
+    if addrs.is_empty() {
+        return Err(ServiceError::Transport {
+            reason: "no loopback socket address resolved for host".into(),
+        });
+    }
 
-    let mut stream =
-        TcpStream::connect_timeout(&addr, timeout).map_err(|err| ServiceError::Transport {
-            reason: format!("loopback connect failed: {err}"),
-        })?;
+    let mut last_err = None;
+    let mut connected = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    let mut stream = connected.ok_or_else(|| ServiceError::Transport {
+        reason: format!(
+            "loopback connect failed: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no reachable loopback address".into())
+        ),
+    })?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let full_path = format!("{}{}", endpoint.base_path, path_and_query);
     let body_bytes = json_body.map(str::as_bytes).unwrap_or(&[]);
 
     let mut req = format!(
@@ -550,7 +629,15 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ServiceError> {
     let body = if is_chunked {
         decode_chunked_body(body_raw)?
     } else if let Some(len) = content_length {
-        body_raw.get(..len).unwrap_or(body_raw).to_vec()
+        body_raw
+            .get(..len)
+            .ok_or_else(|| ServiceError::Transport {
+                reason: format!(
+                    "truncated HTTP response body: expected {len} bytes, got {}",
+                    body_raw.len()
+                ),
+            })?
+            .to_vec()
     } else {
         body_raw.to_vec()
     };
@@ -577,15 +664,28 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, ServiceError> {
         })?;
         data = &data[crlf + 2..];
         if size == 0 {
-            return Ok(out);
+            if data.starts_with(b"\r\n") || data.windows(4).any(|w| w == b"\r\n\r\n") {
+                return Ok(out);
+            }
+            return Err(ServiceError::Transport {
+                reason: "malformed chunked response: missing final chunk terminator".into(),
+            });
         }
-        if data.len() < size + 2 {
+        let needed = size.checked_add(2).ok_or_else(|| ServiceError::Transport {
+            reason: "malformed chunked response: chunk size overflows".into(),
+        })?;
+        if data.len() < needed {
             return Err(ServiceError::Transport {
                 reason: "truncated chunked response body".into(),
             });
         }
+        if &data[size..needed] != b"\r\n" {
+            return Err(ServiceError::Transport {
+                reason: "malformed chunked response: missing CRLF chunk delimiter".into(),
+            });
+        }
         out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        data = &data[needed..];
     }
 }
 

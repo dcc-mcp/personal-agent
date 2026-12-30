@@ -7,10 +7,12 @@
 //! beyond the caller-supplied bearer token, and rejects non-loopback URLs.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use crate::http_wire::{
     JsonValue, LoopbackEndpoint, encode_path_segment, parse_json, send_request,
+    validate_header_value,
 };
 use crate::projection::{TaskPhase, UpstreamReferences};
 use crate::service::{
@@ -74,12 +76,21 @@ pub struct RunReceipt {
     pub status: Option<String>,
 }
 
+/// Structured control receipt returned inside `steer` responses.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ControlReceipt {
+    pub action: Option<String>,
+    pub status: Option<String>,
+    pub run_id: Option<String>,
+    pub reason: Option<String>,
+}
+
 /// Control receipt returned by `POST /api/v1/personal/{agent_id}/runs/{run_id}/steer`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SteerReceipt {
     pub outcome: Option<String>,
     pub cancelled_previous: Option<bool>,
-    pub control: Option<String>,
+    pub control: Option<ControlReceipt>,
 }
 
 /// Schedule definition submitted to `POST /api/v1/personal/{agent_id}/schedules`.
@@ -99,7 +110,7 @@ pub struct InboxSummary {
 }
 
 /// Configuration for [`CueMeshHttpAuthority`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct HttpAdapterConfig {
     pub base_url: String,
     pub agent_id: String,
@@ -107,6 +118,19 @@ pub struct HttpAdapterConfig {
     pub source: String,
     pub notification: NotificationMode,
     pub timeout: Duration,
+}
+
+impl fmt::Debug for HttpAdapterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpAdapterConfig")
+            .field("base_url", &self.base_url)
+            .field("agent_id", &self.agent_id)
+            .field("bearer_token", &"[redacted]")
+            .field("source", &self.source)
+            .field("notification", &self.notification)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl HttpAdapterConfig {
@@ -138,7 +162,7 @@ struct LocalHint {
 
 /// Synchronous HTTP adapter implementing [`UpstreamAuthority`] against a
 /// loopback CueMesh `v0.18.0` server.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CueMeshHttpAuthority {
     endpoint: LoopbackEndpoint,
     agent_id: String,
@@ -150,14 +174,31 @@ pub struct CueMeshHttpAuthority {
     next_local_seq: u64,
 }
 
+impl fmt::Debug for CueMeshHttpAuthority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CueMeshHttpAuthority")
+            .field("endpoint", &self.endpoint)
+            .field("agent_id", &self.agent_id)
+            .field("bearer_token", &"[redacted]")
+            .field("source", &self.source)
+            .field("notification", &self.notification)
+            .field("timeout", &self.timeout)
+            .field("hints", &self.hints)
+            .field("next_local_seq", &self.next_local_seq)
+            .finish()
+    }
+}
+
 impl CueMeshHttpAuthority {
     /// Validate configuration fail-closed and construct the adapter.
     ///
-    /// Rejects empty fields, non-`http://` schemes, and non-loopback hosts.
+    /// Rejects empty fields, disallowed header characters, non-`http://`
+    /// schemes, and non-loopback hosts.
     pub fn new(config: HttpAdapterConfig) -> Result<Self, ServiceError> {
         require_non_empty("base_url", &config.base_url)?;
         require_non_empty("agent_id", &config.agent_id)?;
         require_non_empty("bearer_token", &config.bearer_token)?;
+        validate_header_value("bearer_token", &config.bearer_token)?;
         require_non_empty("source", &config.source)?;
         let endpoint = LoopbackEndpoint::parse(&config.base_url)?;
         Ok(Self {
@@ -173,8 +214,12 @@ impl CueMeshHttpAuthority {
     }
 
     /// Replace the bearer token (for example, to test revocation or rotation).
-    pub fn set_bearer_token(&mut self, token: impl Into<String>) {
-        self.bearer_token = token.into();
+    pub fn set_bearer_token(&mut self, token: impl Into<String>) -> Result<(), ServiceError> {
+        let token = token.into();
+        require_non_empty("bearer_token", &token)?;
+        validate_header_value("bearer_token", &token)?;
+        self.bearer_token = token;
+        Ok(())
     }
 
     /// Submit a personal run via `POST /api/v1/personal/{agent_id}/runs`.
@@ -244,7 +289,7 @@ impl CueMeshHttpAuthority {
         Ok(SteerReceipt {
             outcome: value.get_str("outcome").map(str::to_string),
             cancelled_previous: value.get("cancelled_previous").and_then(JsonValue::as_bool),
-            control: value.get_str("control").map(str::to_string),
+            control: value.get("control").and_then(parse_control_receipt),
         })
     }
 
@@ -277,73 +322,146 @@ impl CueMeshHttpAuthority {
         Ok(status)
     }
 
-    /// Read session events via `GET /api/v1/sessions/{session_id}/events.json?after={after}`.
+    /// Read session events via `GET /api/v1/sessions/{session_id}/events.json?after={cursor}`.
+    ///
+    /// Pass `after = None` to start from CueMesh's initial cursor (`-1`) so
+    /// sequence `0` is included. Follows `next_after` across pages until the
+    /// server returns no further events.
     pub fn get_session_events(
         &self,
         session_id: &str,
-        after: u64,
+        after: Option<u64>,
     ) -> Result<Vec<DelegationRecord>, ServiceError> {
-        require_non_empty("session_id", session_id)?;
-        let path = format!(
-            "/api/v1/sessions/{}/events.json?after={after}",
-            encode_path_segment(session_id)
-        );
-        let value = self.request_json_session("GET", &path, session_id)?;
-        let items = value
-            .get("events")
-            .and_then(JsonValue::as_array)
-            .or_else(|| value.as_array())
-            .unwrap_or(&[]);
-
-        let mut records = Vec::new();
-        for item in items {
-            let seq = item.get("seq").and_then(JsonValue::as_u64).unwrap_or(0);
-            if seq <= after {
-                continue;
-            }
-            let task_id = item
-                .get_str("run_id")
-                .or_else(|| item.get_str("task_id"))
-                .or_else(|| item.get_str("id"))
-                .map(str::to_string);
-            let hint = task_id.as_deref().and_then(|id| self.hints.get(id));
-            let phase = item
-                .get_str("status")
-                .or_else(|| item.get_str("phase"))
-                .map(status_to_phase)
-                .unwrap_or(TaskPhase::Delegated);
-            let receipt = item
-                .get_str("receipt")
-                .or_else(|| item.get_str("user_task_id"))
-                .map(str::to_string)
-                .or_else(|| hint.and_then(|h| h.user_task_id.clone()));
-
-            records.push(DelegationRecord {
-                refs: UpstreamReferences {
-                    goal: item
-                        .get_str("goal_id")
-                        .map(str::to_string)
-                        .or_else(|| hint.map(|h| h.goal_id.clone()))
-                        .unwrap_or_default(),
-                    session: session_id.to_string(),
-                    task: task_id,
-                    receipt,
-                },
-                phase,
-                idempotency_key: item
-                    .get_str("idempotency_key")
-                    .map(str::to_string)
-                    .or_else(|| hint.map(|h| h.idempotency_key.clone()))
-                    .unwrap_or_default(),
-                scope: item
-                    .get_str("scope")
-                    .map(str::to_string)
-                    .or_else(|| hint.map(|h| h.scope.clone()))
-                    .unwrap_or_default(),
-                seq,
-            });
-        }
+        let (records, _) = self.fetch_session_events_all(session_id, after)?;
         Ok(records)
+    }
+
+    fn fetch_session_events_all(
+        &self,
+        session_id: &str,
+        after: Option<u64>,
+    ) -> Result<(Vec<DelegationRecord>, u64), ServiceError> {
+        require_non_empty("session_id", session_id)?;
+        let mut cursor: i64 = match after {
+            Some(seq) => i64::try_from(seq).unwrap_or(i64::MAX),
+            None => -1,
+        };
+        let mut latest_seq: u64 = after.unwrap_or(0);
+        let mut records = Vec::new();
+
+        loop {
+            let path = format!(
+                "/api/v1/sessions/{}/events.json?after={cursor}",
+                encode_path_segment(session_id)
+            );
+            let value = self.request_json_session("GET", &path, session_id)?;
+            let items = value
+                .get("events")
+                .and_then(JsonValue::as_array)
+                .or_else(|| value.as_array())
+                .unwrap_or(&[]);
+
+            if items.is_empty() {
+                break;
+            }
+
+            let mut page_max_cursor = cursor;
+            for item in items {
+                let Some(seq) = item.get("seq").and_then(JsonValue::as_u64) else {
+                    continue;
+                };
+                if let Ok(seq_i64) = i64::try_from(seq)
+                    && seq_i64 > page_max_cursor
+                {
+                    page_max_cursor = seq_i64;
+                }
+                if seq > latest_seq {
+                    latest_seq = seq;
+                }
+                if let Some(after_seq) = after
+                    && seq <= after_seq
+                {
+                    continue;
+                }
+
+                let data = item.get("data");
+                // In CueMesh v0.18.0, top-level `id` identifies the event itself;
+                // run/task identity and lifecycle status live inside `data`.
+                let Some(task_id) = data
+                    .and_then(|d| d.get_str("run_id").or_else(|| d.get_str("task_id")))
+                    .or_else(|| item.get_str("run_id").or_else(|| item.get_str("task_id")))
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                let Some(raw_status) = data
+                    .and_then(|d| d.get_str("status").or_else(|| d.get_str("phase")))
+                    .or_else(|| item.get_str("status").or_else(|| item.get_str("phase")))
+                else {
+                    continue;
+                };
+
+                let hint = self.hints.get(&task_id);
+                let phase = status_to_phase(raw_status);
+                let receipt = data
+                    .and_then(|d| d.get_str("receipt").or_else(|| d.get_str("user_task_id")))
+                    .or_else(|| {
+                        item.get_str("receipt")
+                            .or_else(|| item.get_str("user_task_id"))
+                    })
+                    .map(str::to_string)
+                    .or_else(|| hint.and_then(|h| h.user_task_id.clone()));
+
+                records.push(DelegationRecord {
+                    refs: UpstreamReferences {
+                        goal: data
+                            .and_then(|d| d.get_str("goal_id"))
+                            .or_else(|| item.get_str("goal_id"))
+                            .map(str::to_string)
+                            .or_else(|| hint.map(|h| h.goal_id.clone()))
+                            .unwrap_or_default(),
+                        session: session_id.to_string(),
+                        task: Some(task_id),
+                        receipt,
+                    },
+                    phase,
+                    idempotency_key: data
+                        .and_then(|d| d.get_str("idempotency_key"))
+                        .or_else(|| item.get_str("idempotency_key"))
+                        .map(str::to_string)
+                        .or_else(|| hint.map(|h| h.idempotency_key.clone()))
+                        .unwrap_or_default(),
+                    scope: data
+                        .and_then(|d| d.get_str("scope"))
+                        .or_else(|| item.get_str("scope"))
+                        .map(str::to_string)
+                        .or_else(|| hint.map(|h| h.scope.clone()))
+                        .unwrap_or_default(),
+                    seq,
+                });
+            }
+
+            let next_after = value.get("next_after").and_then(JsonValue::as_i64);
+            match next_after {
+                Some(next) if next > cursor => {
+                    if let Ok(next_u64) = u64::try_from(next)
+                        && next_u64 > latest_seq
+                    {
+                        latest_seq = next_u64;
+                    }
+                    cursor = next;
+                }
+                _ if page_max_cursor > cursor => {
+                    cursor = page_max_cursor;
+                    if value.get("next_after").is_none() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        Ok((records, latest_seq))
     }
 
     /// Read personal timeline entry count via `GET /api/v1/personal/{agent_id}/timeline`.
@@ -354,8 +472,9 @@ impl CueMeshHttpAuthority {
         );
         let value = self.request_json("GET", &path, None, None, None)?;
         let count = value
-            .get("items")
+            .get("messages")
             .and_then(JsonValue::as_array)
+            .or_else(|| value.get("items").and_then(JsonValue::as_array))
             .or_else(|| value.get("events").and_then(JsonValue::as_array))
             .or_else(|| value.as_array())
             .map_or(0, |items| items.len());
@@ -527,31 +646,57 @@ impl UpstreamAuthority for CueMeshHttpAuthority {
             .as_deref()
             .map(status_to_phase)
             .unwrap_or(TaskPhase::Delegated);
-        let receipt = if phase == TaskPhase::Verified {
-            run.user_task_id
-                .clone()
-                .or_else(|| Some(run.run_id.clone()))
-        } else {
-            run.user_task_id.clone()
-        };
-        Ok(self.record_from_hint(run.run_id, phase, receipt))
+        Ok(self.record_from_hint(run.run_id, phase, run.user_task_id))
     }
 
     fn cancel_task(&mut self, task_id: &str) -> Result<DelegationRecord, ServiceError> {
-        let receipt = match self.steer_stop(task_id, None) {
-            Ok(_) => None,
+        let (phase, receipt) = match self.steer_stop(task_id, None) {
+            Ok(steer) => {
+                if steer.outcome.as_deref() == Some("refused") {
+                    let reason = steer
+                        .control
+                        .as_ref()
+                        .and_then(|c| c.reason.as_deref())
+                        .unwrap_or("steer stop refused");
+                    return Err(ServiceError::Conflict {
+                        reason: format!("cannot cancel `{task_id}`: {reason}"),
+                    });
+                }
+                let control_status = steer.control.as_ref().and_then(|c| c.status.as_deref());
+                let is_terminal = matches!(control_status, Some("cancelled" | "canceled"))
+                    || (steer.outcome.as_deref() == Some("stopped")
+                        && steer.cancelled_previous == Some(true)
+                        && !matches!(control_status, Some("cancel_requested" | "pending")));
+                if is_terminal {
+                    (TaskPhase::Cancelled, None)
+                } else if matches!(control_status, Some("cancel_requested" | "pending")) {
+                    (TaskPhase::Delegated, None)
+                } else {
+                    let run = self.get_run(task_id)?;
+                    let phase = run
+                        .status
+                        .as_deref()
+                        .map(status_to_phase)
+                        .unwrap_or(TaskPhase::Delegated);
+                    (phase, run.user_task_id)
+                }
+            }
             Err(ServiceError::TaskNotFound { .. }) => {
                 let cancelled = self.cancel_run(task_id)?;
-                cancelled.user_task_id
+                let phase = cancelled
+                    .status
+                    .as_deref()
+                    .map(status_to_phase)
+                    .unwrap_or(TaskPhase::Delegated);
+                (phase, cancelled.user_task_id)
             }
             Err(err) => return Err(err),
         };
-        Ok(self.record_from_hint(task_id.to_string(), TaskPhase::Cancelled, receipt))
+        Ok(self.record_from_hint(task_id.to_string(), phase, receipt))
     }
 
     fn snapshot_session(&self, session_id: &str) -> Result<SessionSnapshot, ServiceError> {
-        let records = self.get_session_events(session_id, 0)?;
-        let latest_seq = records.iter().map(|r| r.seq).max().unwrap_or(0);
+        let (records, latest_seq) = self.fetch_session_events_all(session_id, None)?;
         Ok(SessionSnapshot {
             session_id: session_id.to_string(),
             records,
@@ -564,6 +709,14 @@ impl UpstreamAuthority for CueMeshHttpAuthority {
         session_id: &str,
         after_seq: u64,
     ) -> Result<Vec<DelegationRecord>, ServiceError> {
+        self.get_session_events(session_id, Some(after_seq))
+    }
+
+    fn events_since_cursor(
+        &self,
+        session_id: &str,
+        after_seq: Option<u64>,
+    ) -> Result<Vec<DelegationRecord>, ServiceError> {
         self.get_session_events(session_id, after_seq)
     }
 }
@@ -574,47 +727,82 @@ fn decode_response(
     task_id: Option<&str>,
     session_id: Option<&str>,
 ) -> Result<JsonValue, ServiceError> {
+    if !(200..=299).contains(&status) {
+        let msg = extract_error_message(body);
+        return match status {
+            401 => Err(ServiceError::Unauthorized {
+                reason: msg.unwrap_or_else(|| "unauthorized".into()),
+            }),
+            403 => Err(ServiceError::PermissionDenied {
+                scope: "personal".into(),
+                reason: msg.unwrap_or_else(|| "forbidden".into()),
+            }),
+            404 => {
+                if let Some(id) = session_id {
+                    Err(ServiceError::SessionNotFound {
+                        session_id: id.to_string(),
+                    })
+                } else {
+                    Err(ServiceError::TaskNotFound {
+                        task_id: task_id.unwrap_or("unknown").to_string(),
+                    })
+                }
+            }
+            409 => Err(ServiceError::Conflict {
+                reason: msg.unwrap_or_else(|| "conflict".into()),
+            }),
+            code => Err(ServiceError::Transport {
+                reason: format!("unexpected HTTP status {code}: {}", msg.unwrap_or_default()),
+            }),
+        };
+    }
+
     let text = std::str::from_utf8(body).map_err(|_| ServiceError::Transport {
         reason: "response body is not valid UTF-8".into(),
     })?;
-    let parsed = if text.trim().is_empty() {
-        JsonValue::Null
+    if text.trim().is_empty() {
+        Ok(JsonValue::Null)
     } else {
         parse_json(text).map_err(|err| ServiceError::Transport {
             reason: format!("invalid JSON response: {err}"),
-        })?
-    };
-
-    match status {
-        200..=299 => Ok(parsed),
-        401 => Err(ServiceError::Unauthorized {
-            reason: extract_message(&parsed).unwrap_or_else(|| "unauthorized".into()),
-        }),
-        403 => Err(ServiceError::PermissionDenied {
-            scope: "personal".into(),
-            reason: extract_message(&parsed).unwrap_or_else(|| "forbidden".into()),
-        }),
-        404 => {
-            if let Some(id) = session_id {
-                Err(ServiceError::SessionNotFound {
-                    session_id: id.to_string(),
-                })
-            } else {
-                Err(ServiceError::TaskNotFound {
-                    task_id: task_id.unwrap_or("unknown").to_string(),
-                })
-            }
-        }
-        409 => Err(ServiceError::Conflict {
-            reason: extract_message(&parsed).unwrap_or_else(|| "conflict".into()),
-        }),
-        code => Err(ServiceError::Transport {
-            reason: format!(
-                "unexpected HTTP status {code}: {}",
-                extract_message(&parsed).unwrap_or_default()
-            ),
-        }),
+        })
     }
+}
+
+fn extract_error_message(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = parse_json(text)
+        && let Some(msg) = extract_message(&parsed)
+    {
+        return Some(msg);
+    }
+    Some(text.to_string())
+}
+
+fn parse_control_receipt(value: &JsonValue) -> Option<ControlReceipt> {
+    if !matches!(value, JsonValue::Object(_)) {
+        return None;
+    }
+    Some(ControlReceipt {
+        action: value
+            .get_str("action")
+            .or_else(|| value.get_str("mode"))
+            .or_else(|| value.get_str("kind"))
+            .map(str::to_string),
+        status: value
+            .get_str("status")
+            .or_else(|| value.get_str("state"))
+            .map(str::to_string),
+        run_id: value.get_str("run_id").map(str::to_string),
+        reason: value
+            .get_str("reason")
+            .or_else(|| value.get_str("detail"))
+            .or_else(|| value.get_str("message"))
+            .map(str::to_string),
+    })
 }
 
 fn extract_message(value: &JsonValue) -> Option<String> {

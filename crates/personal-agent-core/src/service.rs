@@ -102,6 +102,16 @@ pub trait UpstreamAuthority {
         session_id: &str,
         after_seq: u64,
     ) -> Result<Vec<DelegationRecord>, ServiceError>;
+
+    /// Replay events strictly after `after_seq`, or from the authority's
+    /// initial cursor when `after_seq` is `None` (so sequence `0` is included).
+    fn events_since_cursor(
+        &self,
+        session_id: &str,
+        after_seq: Option<u64>,
+    ) -> Result<Vec<DelegationRecord>, ServiceError> {
+        self.events_since(session_id, after_seq.unwrap_or(0))
+    }
 }
 
 /// Thin product service coordinating policy checks with an upstream authority.
@@ -171,6 +181,15 @@ impl<A: UpstreamAuthority> PersonalAgentService<A> {
     ) -> Result<Vec<DelegationRecord>, ServiceError> {
         require_non_empty("session_id", session_id)?;
         self.authority.events_since(session_id, after_seq)
+    }
+
+    pub fn replay_since_cursor(
+        &self,
+        session_id: &str,
+        after_seq: Option<u64>,
+    ) -> Result<Vec<DelegationRecord>, ServiceError> {
+        require_non_empty("session_id", session_id)?;
+        self.authority.events_since_cursor(session_id, after_seq)
     }
 }
 
