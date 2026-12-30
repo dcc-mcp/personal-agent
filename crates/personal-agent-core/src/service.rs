@@ -110,7 +110,7 @@ pub enum TriggerResult {
     },
     Delegated {
         outcome: PolicyOutcome,
-        record: DelegationRecord,
+        record: Box<DelegationRecord>,
     },
 }
 
@@ -235,7 +235,10 @@ impl<A: UpstreamAuthority> PersonalAgentService<A> {
             target_agent_id: target_agent_id.map(str::to_string),
         };
         let record = self.authority.submit_delegation(&request)?;
-        Ok(TriggerResult::Delegated { outcome, record })
+        Ok(TriggerResult::Delegated {
+            outcome,
+            record: Box::new(record),
+        })
     }
 
     pub fn verify(&mut self, task_id: &str) -> Result<DelegationRecord, ServiceError> {

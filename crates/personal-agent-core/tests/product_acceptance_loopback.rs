@@ -392,7 +392,7 @@ fn route(
         let items: Vec<String> = guard
             .events
             .iter()
-            .filter(|e| (e.seq as i64) > after)
+            .filter(|e| e.session_id == "sess-product" && (e.seq as i64) > after)
             .map(|e| {
                 let parent = e
                     .parent_run_id
