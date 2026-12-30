@@ -6,7 +6,9 @@
 
 use std::fmt;
 
-use crate::policy::{self, Decision, Goal, PolicyOutcome, Trigger};
+use crate::policy::{
+    self, Decision, Goal, PolicyOutcome, RevisionedGoal, RevisionedTrigger, Trigger,
+};
 use crate::projection::{TaskPhase, UpstreamReferences};
 
 /// Errors surfaced across the service / authority boundary.
@@ -158,6 +160,54 @@ impl<A: UpstreamAuthority> PersonalAgentService<A> {
 
     pub fn authority(&self) -> &A {
         &self.authority
+    }
+
+    pub fn authority_mut(&mut self) -> &mut A {
+        &mut self.authority
+    }
+
+    /// Evaluate a trigger bound to an authoritative goal revision and optional
+    /// read-only release-watch evidence.
+    ///
+    /// Stale revisions and incomplete release evidence return
+    /// `TriggerResult::NoAction` without forwarding upstream, even if the
+    /// caller marked `trigger.actionable = true`.
+    pub fn handle_revisioned_trigger(
+        &mut self,
+        goal: &RevisionedGoal,
+        session_id: &str,
+        trigger: &RevisionedTrigger,
+        content: Option<&str>,
+    ) -> Result<TriggerResult, ServiceError> {
+        require_non_empty("goal.id", &goal.goal.id)?;
+        require_non_empty("session_id", session_id)?;
+        require_non_empty("trigger.id", &trigger.trigger.id)?;
+        require_non_empty("trigger.idempotency_key", &trigger.trigger.idempotency_key)?;
+        require_non_empty("trigger.requested_scope", &trigger.trigger.requested_scope)?;
+
+        let outcome = policy::evaluate_revisioned(goal, trigger);
+        if outcome.decision == Decision::NoAction {
+            return Ok(TriggerResult::NoAction { outcome });
+        }
+
+        let semantic_key = policy::semantic_evidence_key(goal, trigger);
+        let request = DelegationRequest {
+            goal_id: goal.goal.id.clone(),
+            session_id: session_id.to_string(),
+            trigger_id: trigger.trigger.id.clone(),
+            idempotency_key: trigger.trigger.idempotency_key.clone(),
+            scope: trigger.trigger.requested_scope.clone(),
+            content: content.map(str::to_string),
+            context: semantic_key,
+            user_task: None,
+            parent_run_id: None,
+            target_agent_id: None,
+        };
+        let record = self.authority.submit_delegation(&request)?;
+        Ok(TriggerResult::Delegated {
+            outcome,
+            record: Box::new(record),
+        })
     }
 
     /// Evaluate a trigger once at the service boundary; only forward upstream
