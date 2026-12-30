@@ -13,24 +13,30 @@ use crate::projection::{TaskPhase, UpstreamReferences};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ServiceError {
     EmptyField(&'static str),
+    Unauthorized { reason: String },
     PermissionDenied { scope: String, reason: String },
+    Conflict { reason: String },
     TaskNotFound { task_id: String },
     SessionNotFound { session_id: String },
     InvalidTransition { from: TaskPhase, to: TaskPhase },
+    Transport { reason: String },
 }
 
 impl fmt::Display for ServiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyField(field) => write!(f, "field `{field}` must not be empty"),
+            Self::Unauthorized { reason } => write!(f, "unauthorized: {reason}"),
             Self::PermissionDenied { scope, reason } => {
                 write!(f, "permission denied for scope `{scope}`: {reason}")
             }
+            Self::Conflict { reason } => write!(f, "conflict: {reason}"),
             Self::TaskNotFound { task_id } => write!(f, "task `{task_id}` not found"),
             Self::SessionNotFound { session_id } => write!(f, "session `{session_id}` not found"),
             Self::InvalidTransition { from, to } => {
                 write!(f, "invalid task transition from {from:?} to {to:?}")
             }
+            Self::Transport { reason } => write!(f, "transport error: {reason}"),
         }
     }
 }
@@ -96,6 +102,16 @@ pub trait UpstreamAuthority {
         session_id: &str,
         after_seq: u64,
     ) -> Result<Vec<DelegationRecord>, ServiceError>;
+
+    /// Replay events strictly after `after_seq`, or from the authority's
+    /// initial cursor when `after_seq` is `None` (so sequence `0` is included).
+    fn events_since_cursor(
+        &self,
+        session_id: &str,
+        after_seq: Option<u64>,
+    ) -> Result<Vec<DelegationRecord>, ServiceError> {
+        self.events_since(session_id, after_seq.unwrap_or(0))
+    }
 }
 
 /// Thin product service coordinating policy checks with an upstream authority.
@@ -165,6 +181,15 @@ impl<A: UpstreamAuthority> PersonalAgentService<A> {
     ) -> Result<Vec<DelegationRecord>, ServiceError> {
         require_non_empty("session_id", session_id)?;
         self.authority.events_since(session_id, after_seq)
+    }
+
+    pub fn replay_since_cursor(
+        &self,
+        session_id: &str,
+        after_seq: Option<u64>,
+    ) -> Result<Vec<DelegationRecord>, ServiceError> {
+        require_non_empty("session_id", session_id)?;
+        self.authority.events_since_cursor(session_id, after_seq)
     }
 }
 
