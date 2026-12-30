@@ -16,7 +16,8 @@ use crate::http_wire::{
 };
 use crate::projection::{TaskPhase, UpstreamReferences};
 use crate::service::{
-    DelegationRecord, DelegationRequest, ServiceError, SessionSnapshot, UpstreamAuthority,
+    DelegationRecord, DelegationRequest, ServiceError, SessionSnapshot, TaskIntent, TaskIntentHint,
+    UpstreamAuthority,
 };
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -109,6 +110,88 @@ pub struct InboxSummary {
     pub item_count: usize,
 }
 
+/// Registered agent discovered via `GET /api/v1/agents`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredAgent {
+    pub id: String,
+    pub name: Option<String>,
+    pub agent_type: Option<String>,
+    pub status: Option<String>,
+    pub capabilities: Vec<String>,
+}
+
+/// Registered runtime discovered via `GET /api/v1/runtimes`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredRuntime {
+    pub id: String,
+    pub kind: Option<String>,
+    pub status: Option<String>,
+    pub agent_ids: Vec<String>,
+    pub capabilities: Vec<String>,
+}
+
+/// Registered resident bot discovered via `GET /api/v1/bots`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegisteredBot {
+    pub id: String,
+    pub name: Option<String>,
+    pub agent_id: Option<String>,
+    pub enabled: bool,
+    pub status: Option<String>,
+}
+
+/// Eligible registered targets selected dynamically without hardcoded IDs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredTargets {
+    pub agents: Vec<RegisteredAgent>,
+    pub runtimes: Vec<RegisteredRuntime>,
+    pub bots: Vec<RegisteredBot>,
+}
+
+/// Request sent to `POST /api/v1/sessions/{session_id}/subagents/assign`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SubagentAssignRequest {
+    pub session_id: String,
+    pub agent_id: String,
+    pub prompt: String,
+    pub parent_run_id: String,
+    pub idempotency_key: Option<String>,
+}
+
+/// Child run lineage returned by subagent assign / children / cancel endpoints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChildRunRecord {
+    pub child_id: String,
+    pub run_id: Option<String>,
+    pub parent_run_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub status: Option<String>,
+}
+
+impl ChildRunRecord {
+    /// Returns true only when upstream explicitly reports a cancelled terminal status.
+    pub fn is_confirmed_cancelled(&self) -> bool {
+        matches!(self.status.as_deref(), Some("cancelled" | "canceled"))
+    }
+}
+
+/// Memory update sent to `POST /api/v1/personal/{agent_id}/memory/update`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemoryUpdateRequest {
+    pub action: String,
+    pub content: String,
+    pub source_event_id: Option<String>,
+    pub supersedes: Option<String>,
+}
+
+/// Receipt returned by `POST /api/v1/personal/{agent_id}/memory/update`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MemoryUpdateReceipt {
+    pub invalidated: u64,
+    pub removed: u64,
+    pub source_event_id: Option<String>,
+}
+
 /// Configuration for [`CueMeshHttpAuthority`].
 #[derive(Clone, Eq, PartialEq)]
 pub struct HttpAdapterConfig {
@@ -155,6 +238,8 @@ struct LocalHint {
     goal_id: String,
     session_id: String,
     user_task_id: Option<String>,
+    parent_run_id: Option<String>,
+    child_run_id: Option<String>,
     idempotency_key: String,
     scope: String,
     seq: u64,
@@ -403,14 +488,29 @@ impl CueMeshHttpAuthority {
 
                 let hint = self.hints.get(&task_id);
                 let phase = status_to_phase(raw_status);
-                let receipt = data
-                    .and_then(|d| d.get_str("receipt").or_else(|| d.get_str("user_task_id")))
-                    .or_else(|| {
-                        item.get_str("receipt")
-                            .or_else(|| item.get_str("user_task_id"))
-                    })
+                let user_task_id = data
+                    .and_then(|d| d.get_str("user_task_id"))
+                    .or_else(|| item.get_str("user_task_id"))
                     .map(str::to_string)
                     .or_else(|| hint.and_then(|h| h.user_task_id.clone()));
+                let parent_run_id = data
+                    .and_then(|d| d.get_str("parent_run_id"))
+                    .or_else(|| item.get_str("parent_run_id"))
+                    .map(str::to_string)
+                    .or_else(|| hint.and_then(|h| h.parent_run_id.clone()));
+                let child_run_id = data
+                    .and_then(|d| d.get_str("child_run_id").or_else(|| d.get_str("child_id")))
+                    .or_else(|| {
+                        item.get_str("child_run_id")
+                            .or_else(|| item.get_str("child_id"))
+                    })
+                    .map(str::to_string)
+                    .or_else(|| hint.and_then(|h| h.child_run_id.clone()));
+                let receipt = data
+                    .and_then(|d| d.get_str("receipt"))
+                    .or_else(|| item.get_str("receipt"))
+                    .map(str::to_string)
+                    .or_else(|| user_task_id.clone());
 
                 records.push(DelegationRecord {
                     refs: UpstreamReferences {
@@ -424,6 +524,9 @@ impl CueMeshHttpAuthority {
                         task: Some(task_id),
                         receipt,
                     },
+                    user_task_id,
+                    parent_run_id,
+                    child_run_id,
                     phase,
                     idempotency_key: data
                         .and_then(|d| d.get_str("idempotency_key"))
@@ -520,6 +623,272 @@ impl CueMeshHttpAuthority {
             .unwrap_or(schedule.enabled))
     }
 
+    /// List registered agents via `GET /api/v1/agents`.
+    pub fn list_agents(&self) -> Result<Vec<RegisteredAgent>, ServiceError> {
+        let value = self.request_json("GET", "/api/v1/agents", None, None, None)?;
+        let items = value
+            .get("agents")
+            .and_then(JsonValue::as_array)
+            .or_else(|| value.as_array())
+            .unwrap_or(&[]);
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                let id = item.get_str("id")?.to_string();
+                Some(RegisteredAgent {
+                    id,
+                    name: item.get_str("name").map(str::to_string),
+                    agent_type: item
+                        .get_str("type")
+                        .or_else(|| item.get_str("agent_type"))
+                        .map(str::to_string),
+                    status: item.get_str("status").map(str::to_string),
+                    capabilities: extract_string_list(item.get("capabilities")),
+                })
+            })
+            .collect())
+    }
+
+    /// List registered runtimes via `GET /api/v1/runtimes`.
+    pub fn list_runtimes(&self) -> Result<Vec<RegisteredRuntime>, ServiceError> {
+        let value = self.request_json("GET", "/api/v1/runtimes", None, None, None)?;
+        let items = value
+            .get("runtimes")
+            .and_then(JsonValue::as_array)
+            .or_else(|| value.as_array())
+            .unwrap_or(&[]);
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                let id = item.get_str("id")?.to_string();
+                Some(RegisteredRuntime {
+                    id,
+                    kind: item.get_str("kind").map(str::to_string),
+                    status: item.get_str("status").map(str::to_string),
+                    agent_ids: extract_string_list(item.get("agent_ids")),
+                    capabilities: extract_string_list(item.get("capabilities")),
+                })
+            })
+            .collect())
+    }
+
+    /// List registered bots via `GET /api/v1/bots`.
+    pub fn list_bots(&self) -> Result<Vec<RegisteredBot>, ServiceError> {
+        let value = self.request_json("GET", "/api/v1/bots", None, None, None)?;
+        let items = value
+            .get("bots")
+            .and_then(JsonValue::as_array)
+            .or_else(|| value.as_array())
+            .unwrap_or(&[]);
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                let id = item.get_str("id")?.to_string();
+                Some(RegisteredBot {
+                    id,
+                    name: item.get_str("name").map(str::to_string),
+                    agent_id: item.get_str("agent_id").map(str::to_string),
+                    enabled: item
+                        .get("enabled")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(true),
+                    status: item.get_str("status").map(str::to_string),
+                })
+            })
+            .collect())
+    }
+
+    /// Dynamically discover eligible registered bots, agents, and runtimes
+    /// without hardcoding any bot or agent identifier.
+    pub fn discover_eligible_targets(
+        &self,
+        required_capability: Option<&str>,
+    ) -> Result<DiscoveredTargets, ServiceError> {
+        let agents: Vec<RegisteredAgent> = self
+            .list_agents()?
+            .into_iter()
+            .filter(|a| {
+                is_active_status(a.status.as_deref())
+                    && has_capability(&a.capabilities, required_capability)
+            })
+            .collect();
+        let runtimes: Vec<RegisteredRuntime> = self
+            .list_runtimes()?
+            .into_iter()
+            .filter(|r| {
+                is_active_status(r.status.as_deref())
+                    && has_capability(&r.capabilities, required_capability)
+            })
+            .collect();
+        let bots: Vec<RegisteredBot> = self
+            .list_bots()?
+            .into_iter()
+            .filter(|b| {
+                b.enabled
+                    && is_active_status(b.status.as_deref())
+                    && (required_capability.is_none()
+                        || b.agent_id
+                            .as_deref()
+                            .is_some_and(|aid| agents.iter().any(|a| a.id == aid)))
+            })
+            .collect();
+        Ok(DiscoveredTargets {
+            agents,
+            runtimes,
+            bots,
+        })
+    }
+
+    /// Delegate a child run under `parent_run_id` via
+    /// `POST /api/v1/sessions/{session_id}/subagents/assign` using the
+    /// CueMesh `v0.18.0` `AssignSubagentInput` contract.
+    pub fn assign_subagent(
+        &self,
+        req: &SubagentAssignRequest,
+    ) -> Result<ChildRunRecord, ServiceError> {
+        require_non_empty("session_id", &req.session_id)?;
+        require_non_empty("agent_id", &req.agent_id)?;
+        require_non_empty("prompt", &req.prompt)?;
+        require_non_empty("parent_run_id", &req.parent_run_id)?;
+        let key = req
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .ok_or(ServiceError::EmptyField("idempotency_key"))?;
+
+        let mut recipient = BTreeMap::new();
+        recipient.insert("agent_id".into(), JsonValue::String(req.agent_id.clone()));
+        recipient.insert("label".into(), JsonValue::String(req.agent_id.clone()));
+        recipient.insert("task".into(), JsonValue::String(req.prompt.clone()));
+        recipient.insert("instructions".into(), JsonValue::String(String::new()));
+        recipient.insert("skill_ids".into(), JsonValue::Array(Vec::new()));
+
+        let mut payload = BTreeMap::new();
+        payload.insert("key".into(), JsonValue::String(key.to_string()));
+        payload.insert("recipient".into(), JsonValue::Object(recipient));
+        payload.insert(
+            "parent_run_id".into(),
+            JsonValue::String(req.parent_run_id.clone()),
+        );
+        let body = JsonValue::Object(payload).to_json_string();
+        let path = format!(
+            "/api/v1/sessions/{}/subagents/assign",
+            encode_path_segment(&req.session_id)
+        );
+        let value = self.request_json(
+            "POST",
+            &path,
+            Some(key),
+            Some(&body),
+            Some(&req.parent_run_id),
+        )?;
+        let children = value
+            .get("children")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| ServiceError::Transport {
+                reason: "subagent assign response missing `children` array".into(),
+            })?;
+        let selected = select_assigned_child(children, &req.agent_id, &req.agent_id)?;
+        parse_child_run(selected, Some(&req.parent_run_id))
+    }
+
+    /// List child runs associated with `parent_run_id` via
+    /// `GET /api/v1/runs/{parent_run_id}/children`.
+    pub fn list_run_children(
+        &self,
+        parent_run_id: &str,
+    ) -> Result<Vec<ChildRunRecord>, ServiceError> {
+        require_non_empty("parent_run_id", parent_run_id)?;
+        let path = format!(
+            "/api/v1/runs/{}/children",
+            encode_path_segment(parent_run_id)
+        );
+        let value = self.request_json("GET", &path, None, None, Some(parent_run_id))?;
+        let items = value
+            .get("children")
+            .and_then(JsonValue::as_array)
+            .or_else(|| value.as_array())
+            .unwrap_or(&[]);
+        Ok(items
+            .iter()
+            .filter_map(|item| parse_child_run(item, Some(parent_run_id)).ok())
+            .collect())
+    }
+
+    /// Cancel only a single child subagent run via
+    /// `POST /api/v1/sessions/{session_id}/subagents/{child_id}/cancel`.
+    ///
+    /// Does not fabricate a cancelled status; inspect
+    /// [`ChildRunRecord::is_confirmed_cancelled`] to confirm upstream outcome.
+    pub fn cancel_subagent(
+        &self,
+        session_id: &str,
+        child_id: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<ChildRunRecord, ServiceError> {
+        require_non_empty("session_id", session_id)?;
+        require_non_empty("child_id", child_id)?;
+        let path = format!(
+            "/api/v1/sessions/{}/subagents/{}/cancel",
+            encode_path_segment(session_id),
+            encode_path_segment(child_id)
+        );
+        let value =
+            self.request_json("POST", &path, idempotency_key, Some("{}"), Some(child_id))?;
+        let mut child = parse_child_run(&value, None).unwrap_or(ChildRunRecord {
+            child_id: child_id.to_string(),
+            run_id: value.get_str("run_id").map(str::to_string),
+            parent_run_id: value.get_str("parent_run_id").map(str::to_string),
+            agent_id: value.get_str("agent_id").map(str::to_string),
+            status: value.get_str("status").map(str::to_string),
+        });
+        if child.child_id.is_empty() {
+            child.child_id = child_id.to_string();
+        }
+        Ok(child)
+    }
+
+    /// Update personal memory provenance via
+    /// `POST /api/v1/personal/{agent_id}/memory/update`.
+    pub fn update_memory(
+        &self,
+        req: &MemoryUpdateRequest,
+    ) -> Result<MemoryUpdateReceipt, ServiceError> {
+        require_non_empty("memory.action", &req.action)?;
+        require_non_empty("memory.content", &req.content)?;
+
+        let mut payload = BTreeMap::new();
+        payload.insert("action".into(), JsonValue::String(req.action.clone()));
+        payload.insert("content".into(), JsonValue::String(req.content.clone()));
+        if let Some(source_event_id) = &req.source_event_id {
+            payload.insert(
+                "source_event_id".into(),
+                JsonValue::String(source_event_id.clone()),
+            );
+        }
+        if let Some(supersedes) = &req.supersedes {
+            payload.insert("supersedes".into(), JsonValue::String(supersedes.clone()));
+        }
+        let body = JsonValue::Object(payload).to_json_string();
+        let path = format!(
+            "/api/v1/personal/{}/memory/update",
+            encode_path_segment(&self.agent_id)
+        );
+        let value = self.request_json("POST", &path, None, Some(&body), None)?;
+        Ok(MemoryUpdateReceipt {
+            invalidated: value
+                .get("invalidated")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            removed: value
+                .get("removed")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(0),
+            source_event_id: value.get_str("source_event_id").map(str::to_string),
+        })
+    }
+
     fn request_json(
         &self,
         method: &str,
@@ -573,6 +942,9 @@ impl CueMeshHttpAuthority {
                 existing.user_task_id.clone_from(&receipt);
             }
         }
+        let resolved_user_task_id = receipt
+            .clone()
+            .or_else(|| hint.as_ref().and_then(|h| h.user_task_id.clone()));
         DelegationRecord {
             refs: UpstreamReferences {
                 goal: hint.as_ref().map(|h| h.goal_id.clone()).unwrap_or_default(),
@@ -581,8 +953,11 @@ impl CueMeshHttpAuthority {
                     .map(|h| h.session_id.clone())
                     .unwrap_or_default(),
                 task: Some(run_id),
-                receipt: receipt.or_else(|| hint.as_ref().and_then(|h| h.user_task_id.clone())),
+                receipt: resolved_user_task_id.clone(),
             },
+            user_task_id: resolved_user_task_id,
+            parent_run_id: hint.as_ref().and_then(|h| h.parent_run_id.clone()),
+            child_run_id: hint.as_ref().and_then(|h| h.child_run_id.clone()),
             phase,
             idempotency_key: hint
                 .as_ref()
@@ -599,21 +974,51 @@ impl UpstreamAuthority for CueMeshHttpAuthority {
         &mut self,
         request: &DelegationRequest,
     ) -> Result<DelegationRecord, ServiceError> {
-        let content = format!(
-            "goal={} session={} trigger={} scope={}",
-            request.goal_id, request.session_id, request.trigger_id, request.scope
-        );
-        let hint = UserTaskHint {
-            intent: UserTaskIntent::New,
-            alias: Some(request.trigger_id.clone()),
-            target_id: None,
-            summary: Some(format!("goal:{}", request.goal_id)),
+        if request
+            .parent_run_id
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            return Err(ServiceError::Conflict {
+                reason:
+                    "parent_run_id is not supported by submit_personal_run; use assign_subagent"
+                        .into(),
+            });
+        }
+        if let Some(target_agent_id) = request
+            .target_agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            && target_agent_id != self.agent_id
+        {
+            return Err(ServiceError::Conflict {
+                reason: format!(
+                    "target_agent_id `{target_agent_id}` does not match configured personal agent `{}`; use assign_subagent or configure a matching authority",
+                    self.agent_id
+                ),
+            });
+        }
+        let base_content = request
+            .content
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .ok_or(ServiceError::EmptyField("content"))?;
+        let content = match request
+            .context
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            Some(ctx) => format!("{base_content}\n\nContext: {ctx}"),
+            None => base_content.to_string(),
         };
+        let hint = request.user_task.as_ref().map(task_intent_hint_to_wire);
         let receipt = self.submit_personal_run(
             &content,
             &request.idempotency_key,
             Some(self.notification),
-            Some(&hint),
+            hint.as_ref(),
         )?;
         let phase = receipt
             .status
@@ -631,6 +1036,8 @@ impl UpstreamAuthority for CueMeshHttpAuthority {
                     .clone()
                     .unwrap_or_else(|| request.session_id.clone()),
                 user_task_id: upstream_receipt.clone(),
+                parent_run_id: None,
+                child_run_id: None,
                 idempotency_key: request.idempotency_key.clone(),
                 scope: request.scope.clone(),
                 seq: 0,
@@ -838,6 +1245,113 @@ fn status_to_phase(status: &str) -> TaskPhase {
         "proposed" => TaskPhase::Proposed,
         _ => TaskPhase::Delegated,
     }
+}
+
+fn task_intent_hint_to_wire(hint: &TaskIntentHint) -> UserTaskHint {
+    let intent = match hint.intent {
+        TaskIntent::New => UserTaskIntent::New,
+        TaskIntent::Resume => UserTaskIntent::Resume,
+        TaskIntent::Reopen => UserTaskIntent::Reopen,
+        TaskIntent::Correct => UserTaskIntent::Correct,
+    };
+    UserTaskHint {
+        intent,
+        alias: hint.alias.clone(),
+        target_id: hint.target_id.clone(),
+        summary: hint.summary.clone(),
+    }
+}
+
+fn extract_string_list(value: Option<&JsonValue>) -> Vec<String> {
+    value
+        .and_then(JsonValue::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(JsonValue::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn is_active_status(status: Option<&str>) -> bool {
+    !matches!(
+        status,
+        Some("offline" | "disabled" | "stopped" | "unavailable" | "error")
+    )
+}
+
+fn has_capability(caps: &[String], required: Option<&str>) -> bool {
+    match required {
+        None => true,
+        Some(cap) => caps.iter().any(|c| c == cap),
+    }
+}
+
+fn select_assigned_child<'a>(
+    children: &'a [JsonValue],
+    agent_id: &str,
+    label: &str,
+) -> Result<&'a JsonValue, ServiceError> {
+    if children.is_empty() {
+        return Err(ServiceError::Transport {
+            reason: "subagent assign response returned empty `children` array".into(),
+        });
+    }
+    let by_agent: Vec<&JsonValue> = children
+        .iter()
+        .filter(|item| item.get_str("agent_id") == Some(agent_id))
+        .collect();
+    if by_agent.len() == 1 {
+        return Ok(by_agent[0]);
+    }
+    if by_agent.len() > 1 {
+        let by_label: Vec<&JsonValue> = by_agent
+            .into_iter()
+            .filter(|item| item.get_str("label") == Some(label))
+            .collect();
+        if by_label.len() == 1 {
+            return Ok(by_label[0]);
+        }
+        return Err(ServiceError::Transport {
+            reason: format!(
+                "ambiguous subagent assign response: multiple children matched agent `{agent_id}`"
+            ),
+        });
+    }
+    Err(ServiceError::Transport {
+        reason: format!("subagent assign response did not contain child for agent `{agent_id}`"),
+    })
+}
+
+fn parse_child_run(
+    value: &JsonValue,
+    default_parent: Option<&str>,
+) -> Result<ChildRunRecord, ServiceError> {
+    let child_id = value
+        .get_str("child_id")
+        .or_else(|| value.get_str("child_run_id"))
+        .or_else(|| value.get_str("session_id"))
+        .or_else(|| value.get_str("id"))
+        .or_else(|| value.get_str("run_id"))
+        .ok_or_else(|| ServiceError::Transport {
+            reason: "missing child identifier in subagent response".into(),
+        })?
+        .to_string();
+    Ok(ChildRunRecord {
+        child_id,
+        run_id: value
+            .get_str("child_run_id")
+            .or_else(|| value.get_str("run_id"))
+            .map(str::to_string),
+        parent_run_id: value
+            .get_str("parent_run_id")
+            .map(str::to_string)
+            .or_else(|| default_parent.map(str::to_string)),
+        agent_id: value.get_str("agent_id").map(str::to_string),
+        status: value.get_str("status").map(str::to_string),
+    })
 }
 
 fn require_non_empty(field: &'static str, value: &str) -> Result<(), ServiceError> {

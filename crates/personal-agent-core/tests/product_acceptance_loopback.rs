@@ -1,0 +1,808 @@
+//! Executable product-acceptance loopback fixture for real goal content,
+//! dynamic target discovery, parent/child delegation, single-child cancel,
+//! silent follow-up, and reconnect replay.
+//!
+//! NOTE: This test runs against an in-process synthetic HTTP/1.1 loopback
+//! server simulating CueMesh `v0.18.0` contracts. It does NOT launch or verify
+//! an official `cuemesh-v0.18.0` binary or Desktop native host consumer.
+#![cfg(feature = "http-adapter")]
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use personal_agent_core::adapters::{CliClientAdapter, PanelClientAdapter, SurfaceClient};
+use personal_agent_core::http_adapter::{
+    CueMeshHttpAuthority, HttpAdapterConfig, MemoryUpdateRequest, NotificationMode,
+    ScheduleRequest, SubagentAssignRequest,
+};
+use personal_agent_core::policy::{Decision, Goal, Trigger};
+use personal_agent_core::projection::TaskPhase;
+use personal_agent_core::service::{
+    PersonalAgentService, ServiceError, TaskIntent, TaskIntentHint, TriggerResult,
+};
+
+const VALID_TOKEN: &str = "acceptance-loopback-token";
+const ASSISTANT_ID: &str = "assistant-configured";
+
+#[derive(Clone)]
+struct ChildState {
+    assign_key: String,
+    child_session_id: String,
+    child_run_id: String,
+    parent_run_id: String,
+    agent_id: String,
+    label: String,
+    status: String,
+}
+
+#[derive(Clone)]
+struct EventEntry {
+    seq: u64,
+    session_id: String,
+    run_id: String,
+    user_task_id: String,
+    parent_run_id: Option<String>,
+    child_run_id: Option<String>,
+    status: String,
+}
+
+#[derive(Default)]
+struct AcceptanceState {
+    next_run: u64,
+    next_task: u64,
+    next_child: u64,
+    next_seq: u64,
+    last_submitted_content: Option<String>,
+    last_submitted_intent: Option<String>,
+    runs: BTreeMap<String, (String, String, String)>, // run_id -> (session_id, user_task_id, status)
+    children: BTreeMap<String, ChildState>,
+    events: Vec<EventEntry>,
+    inbox: Vec<String>,
+    schedules: BTreeMap<String, bool>,
+    memory_provenance: Vec<String>,
+    requests: usize,
+    dispatch_count: usize,
+}
+
+struct AcceptanceServer {
+    base_url: String,
+    state: Arc<Mutex<AcceptanceState>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl AcceptanceServer {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let state = Arc::new(Mutex::new(AcceptanceState::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_state = Arc::clone(&state);
+        let server_stop = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !server_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        serve_conn(&mut stream, &server_state);
+                    }
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            state,
+            stop,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for AcceptanceServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_conn(stream: &mut TcpStream, state: &Arc<Mutex<AcceptanceState>>) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => return,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+            }
+            Err(_) => return,
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+
+    let mut auth = None;
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "authorization" {
+                auth = Some(val.to_string());
+            } else if key == "content-length" {
+                content_len = val.parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    while body.len() < content_len {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&tmp[..n]),
+            Err(_) => break,
+        }
+    }
+    let body_str = String::from_utf8_lossy(&body[..content_len.min(body.len())]).to_string();
+    let (status, resp_body) = route(state, method, target, auth.as_deref(), &body_str);
+    let resp = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn json_str<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\":\"");
+    let start = body.find(&needle)? + needle.len();
+    let rest = &body[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn route(
+    state: &Arc<Mutex<AcceptanceState>>,
+    method: &str,
+    target: &str,
+    auth: Option<&str>,
+    body: &str,
+) -> (u16, String) {
+    let mut guard = state.lock().expect("lock");
+    guard.requests += 1;
+
+    if auth != Some(&format!("Bearer {VALID_TOKEN}")) {
+        return (401, r#"{"error":"unauthorized"}"#.into());
+    }
+
+    let path = target.split('?').next().unwrap_or(target);
+    let query = target.split('?').nth(1).unwrap_or("");
+
+    if method == "GET" && path == "/api/v1/agents" {
+        return (
+            200,
+            r#"{"agents":[
+                {"id":"worker-alpha","name":"Alpha","type":"resident","status":"ready","capabilities":["brief.write","research"]},
+                {"id":"worker-beta","name":"Beta","type":"runtime","status":"ready","capabilities":["brief.write","verify"]},
+                {"id":"worker-offline","name":"Offline","type":"runtime","status":"offline","capabilities":["brief.write"]}
+            ]}"#
+            .into(),
+        );
+    }
+
+    if method == "GET" && path == "/api/v1/runtimes" {
+        return (
+            200,
+            r#"{"runtimes":[
+                {"id":"rt-alpha","kind":"local","status":"ready","agent_ids":["worker-alpha"],"capabilities":["brief.write"]},
+                {"id":"rt-beta","kind":"local","status":"ready","agent_ids":["worker-beta"],"capabilities":["brief.write"]},
+                {"id":"rt-disabled","kind":"local","status":"disabled","agent_ids":["worker-offline"],"capabilities":["brief.write"]}
+            ]}"#
+            .into(),
+        );
+    }
+
+    if method == "GET" && path == "/api/v1/bots" {
+        return (
+            200,
+            r#"{"bots":[
+                {"id":"bot-alpha","name":"Alpha Bot","agent_id":"worker-alpha","enabled":true,"status":"ready"},
+                {"id":"bot-paused","name":"Paused Bot","agent_id":"worker-offline","enabled":false,"status":"ready"}
+            ]}"#
+            .into(),
+        );
+    }
+
+    let runs_path = format!("/api/v1/personal/{ASSISTANT_ID}/runs");
+    if method == "POST" && path == runs_path {
+        guard.next_run += 1;
+        guard.next_task += 1;
+        guard.next_seq += 1;
+        guard.dispatch_count += 1;
+        let run_id = format!("run-{}", guard.next_run);
+        let ut = json_str(body, "target_id")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ut-{}", guard.next_task));
+        let session_id = "sess-product".to_string();
+        let silent = json_str(body, "notification") == Some("silent");
+        guard.last_submitted_content = json_str(body, "content").map(str::to_string);
+        guard.last_submitted_intent = json_str(body, "intent").map(str::to_string);
+
+        let status = if silent { "completed" } else { "running" }.to_string();
+        guard.runs.insert(
+            run_id.clone(),
+            (session_id.clone(), ut.clone(), status.clone()),
+        );
+        let seq = guard.next_seq;
+        guard.events.push(EventEntry {
+            seq,
+            session_id: session_id.clone(),
+            run_id: run_id.clone(),
+            user_task_id: ut.clone(),
+            parent_run_id: None,
+            child_run_id: None,
+            status: status.clone(),
+        });
+        if !silent {
+            guard.inbox.push(run_id.clone());
+        }
+        return (
+            202,
+            format!(
+                r#"{{"id":"{run_id}","run_id":"{run_id}","user_task_id":"{ut}","session_id":"{session_id}","status":"{status}"}}"#
+            ),
+        );
+    }
+
+    if method == "POST" && path == "/api/v1/sessions/sess-product/subagents/assign" {
+        // Strictly enforce CueMesh v0.18.0 AssignSubagentInput shape (deny_unknown_fields).
+        if !body.contains("\"recipient\":{") || body.contains("\"prompt\":") {
+            return (
+                422,
+                r#"{"error":"invalid AssignSubagentInput payload"}"#.into(),
+            );
+        }
+        let Some(assign_key) = json_str(body, "key")
+            .filter(|k| !k.trim().is_empty())
+            .map(str::to_string)
+        else {
+            return (422, r#"{"error":"missing key"}"#.into());
+        };
+        if let Some(existing) = guard.children.values().find(|c| c.assign_key == assign_key) {
+            return (
+                200,
+                format!(
+                    r#"{{"children":[{{"proposal_id":"prop_{}","agent_id":"{}","session_id":"{}","run_id":"{}","label":"{}","status":"{}"}}]}}"#,
+                    existing.child_run_id,
+                    existing.agent_id,
+                    existing.child_session_id,
+                    existing.child_run_id,
+                    existing.label,
+                    existing.status
+                ),
+            );
+        }
+        guard.next_child += 1;
+        guard.next_seq += 1;
+        let n = guard.next_child;
+        let child_session_id = format!("child-sess-{n}");
+        let child_run_id = format!("child-run-{n}");
+        let recipient_start = body.find("\"recipient\":{").unwrap_or(0);
+        let recipient_slice = &body[recipient_start..];
+        let agent_id = json_str(recipient_slice, "agent_id")
+            .unwrap_or("")
+            .to_string();
+        let label = json_str(recipient_slice, "label")
+            .unwrap_or(&agent_id)
+            .to_string();
+        let parent_run_id = json_str(body, "parent_run_id").unwrap_or("").to_string();
+        guard.children.insert(
+            child_session_id.clone(),
+            ChildState {
+                assign_key,
+                child_session_id: child_session_id.clone(),
+                child_run_id: child_run_id.clone(),
+                parent_run_id: parent_run_id.clone(),
+                agent_id: agent_id.clone(),
+                label: label.clone(),
+                status: "running".into(),
+            },
+        );
+        let seq = guard.next_seq;
+        guard.events.push(EventEntry {
+            seq,
+            session_id: "sess-product".into(),
+            run_id: child_session_id.clone(),
+            user_task_id: "ut-1".into(),
+            parent_run_id: Some(parent_run_id.clone()),
+            child_run_id: Some(child_session_id.clone()),
+            status: "running".into(),
+        });
+        return (
+            200,
+            format!(
+                r#"{{"children":[{{"proposal_id":"prop_{child_run_id}","agent_id":"{agent_id}","session_id":"{child_session_id}","run_id":"{child_run_id}","label":"{label}","status":"running"}}],"issue":null}}"#
+            ),
+        );
+    }
+
+    if method == "GET" && path.starts_with("/api/v1/runs/") && path.ends_with("/children") {
+        let parent_id = path
+            .trim_start_matches("/api/v1/runs/")
+            .trim_end_matches("/children");
+        let items: Vec<String> = guard
+            .children
+            .values()
+            .filter(|c| c.parent_run_id == parent_id)
+            .map(|c| {
+                format!(
+                    r#"{{"proposal_id":"prop_{}","agent_id":"{}","session_id":"{}","run_id":"{}","label":"{}","parent_run_id":"{}","status":"{}"}}"#,
+                    c.child_run_id,
+                    c.agent_id,
+                    c.child_session_id,
+                    c.child_run_id,
+                    c.label,
+                    c.parent_run_id,
+                    c.status
+                )
+            })
+            .collect();
+        return (
+            200,
+            format!(
+                r#"{{"children":[{}],"parent":"{parent_id}","run_id":"{parent_id}"}}"#,
+                items.join(",")
+            ),
+        );
+    }
+
+    if method == "POST"
+        && path.starts_with("/api/v1/sessions/sess-product/subagents/")
+        && path.ends_with("/cancel")
+    {
+        let child_id = path
+            .trim_start_matches("/api/v1/sessions/sess-product/subagents/")
+            .trim_end_matches("/cancel");
+        let Some(child) = guard.children.get_mut(child_id) else {
+            return (404, r#"{"error":"child not found"}"#.into());
+        };
+        child.status = "cancelled".into();
+        let parent_run_id = child.parent_run_id.clone();
+        let child_run_id = child.child_run_id.clone();
+        let label = child.label.clone();
+        guard.next_seq += 1;
+        let seq = guard.next_seq;
+        guard.events.push(EventEntry {
+            seq,
+            session_id: "sess-product".into(),
+            run_id: child_id.to_string(),
+            user_task_id: "ut-1".into(),
+            parent_run_id: Some(parent_run_id.clone()),
+            child_run_id: Some(child_id.to_string()),
+            status: "cancelled".into(),
+        });
+        return (
+            200,
+            format!(
+                r#"{{"parent_session_id":"sess-product","session_id":"{child_id}","run_id":"{child_run_id}","cancelled_run_ids":["{child_run_id}"],"label":"{label}","cancelled":true,"status":"cancelled"}}"#
+            ),
+        );
+    }
+
+    if method == "GET" && path.starts_with("/api/v1/runs/") {
+        let run_id = path.trim_start_matches("/api/v1/runs/");
+        let Some((sess, ut, status)) = guard.runs.get_mut(run_id) else {
+            return (404, r#"{"error":"run not found"}"#.into());
+        };
+        if *status == "running" {
+            *status = "completed".into();
+            let sess_c = sess.clone();
+            let ut_c = ut.clone();
+            guard.next_seq += 1;
+            let seq = guard.next_seq;
+            guard.events.push(EventEntry {
+                seq,
+                session_id: sess_c,
+                run_id: run_id.to_string(),
+                user_task_id: ut_c,
+                parent_run_id: None,
+                child_run_id: None,
+                status: "completed".into(),
+            });
+        }
+        let (sess, ut, status) = guard.runs.get(run_id).unwrap();
+        return (
+            200,
+            format!(
+                r#"{{"id":"{run_id}","session_id":"{sess}","user_task_id":"{ut}","status":"{status}"}}"#
+            ),
+        );
+    }
+
+    if method == "GET" && path == "/api/v1/sessions/sess-product/events.json" {
+        let after: i64 = query
+            .strip_prefix("after=")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(-1);
+        let items: Vec<String> = guard
+            .events
+            .iter()
+            .filter(|e| e.session_id == "sess-product" && (e.seq as i64) > after)
+            .map(|e| {
+                let parent = e
+                    .parent_run_id
+                    .as_deref()
+                    .map(|p| format!(r#","parent_run_id":"{p}""#))
+                    .unwrap_or_default();
+                let child = e
+                    .child_run_id
+                    .as_deref()
+                    .map(|c| format!(r#","child_run_id":"{c}""#))
+                    .unwrap_or_default();
+                format!(
+                    r#"{{"seq":{},"data":{{"run_id":"{}","user_task_id":"{}","status":"{}"{parent}{child}}}}}"#,
+                    e.seq, e.run_id, e.user_task_id, e.status
+                )
+            })
+            .collect();
+        let next_after = guard.events.last().map(|e| e.seq as i64).unwrap_or(after);
+        return (
+            200,
+            format!(
+                r#"{{"events":[{}],"next_after":{next_after}}}"#,
+                items.join(",")
+            ),
+        );
+    }
+
+    if method == "GET" && path == "/api/v1/inbox" {
+        let items: Vec<String> = guard.inbox.iter().map(|i| format!(r#""{i}""#)).collect();
+        return (200, format!(r#"{{"items":[{}]}}"#, items.join(",")));
+    }
+
+    if method == "POST" && path == format!("/api/v1/personal/{ASSISTANT_ID}/schedules") {
+        let id = json_str(body, "id").unwrap_or("sched-1").to_string();
+        let enabled = !body.contains("\"enabled\":false");
+        guard.schedules.insert(id.clone(), enabled);
+        return (200, format!(r#"{{"id":"{id}","enabled":{enabled}}}"#));
+    }
+
+    if method == "POST" && path == format!("/api/v1/personal/{ASSISTANT_ID}/memory/update") {
+        if let Some(evt) = json_str(body, "source_event_id") {
+            guard.memory_provenance.push(evt.to_string());
+        }
+        return (
+            200,
+            format!(
+                r#"{{"invalidated":0,"removed":0,"source_event_id":"{}"}}"#,
+                json_str(body, "source_event_id").unwrap_or("")
+            ),
+        );
+    }
+
+    (404, r#"{"error":"not found"}"#.into())
+}
+
+#[test]
+fn real_goal_rejects_missing_content_without_fabricating_identifiers() {
+    let server = AcceptanceServer::start();
+    let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &server.base_url,
+        ASSISTANT_ID,
+        VALID_TOKEN,
+    ))
+    .expect("adapter");
+    let mut service = PersonalAgentService::new(authority);
+
+    let goal = Goal {
+        id: "goal-weekly".into(),
+        scope: "brief.write".into(),
+        active: true,
+        allow_proactive: true,
+    };
+    let trigger = Trigger {
+        id: "trig-empty".into(),
+        goal_id: "goal-weekly".into(),
+        idempotency_key: "idem-empty-content".into(),
+        requested_scope: "brief.write".into(),
+        actionable: true,
+    };
+
+    let err = service
+        .handle_trigger(&goal, "sess-product", &trigger)
+        .expect_err("missing content must fail closed");
+    assert_eq!(err, ServiceError::EmptyField("content"));
+    assert_eq!(server.state.lock().unwrap().dispatch_count, 0);
+}
+
+#[test]
+fn full_product_flow_discovery_lineage_single_child_cancel_and_quiet_followup() {
+    let server = AcceptanceServer::start();
+    let mut config = HttpAdapterConfig::loopback(&server.base_url, ASSISTANT_ID, VALID_TOKEN);
+    config.notification = NotificationMode::Silent;
+    let authority = CueMeshHttpAuthority::new(config).expect("adapter");
+    let mut service = PersonalAgentService::new(authority);
+    let mut cli = CliClientAdapter::new();
+    let mut panel = PanelClientAdapter::new();
+
+    // 1. Dynamically discover eligible targets without hardcoding IDs.
+    let targets = service
+        .authority()
+        .discover_eligible_targets(Some("brief.write"))
+        .expect("discovery");
+    assert_eq!(targets.agents.len(), 2);
+    assert_eq!(targets.runtimes.len(), 2);
+    assert_eq!(targets.bots.len(), 1);
+    let primary_agent = &targets.agents[0].id;
+    let secondary_agent = &targets.agents[1].id;
+
+    let missing_cap = service
+        .authority()
+        .discover_eligible_targets(Some("nonexistent"))
+        .expect("discovery nonexistent");
+    assert!(missing_cap.agents.is_empty());
+    assert!(missing_cap.runtimes.is_empty());
+    assert!(missing_cap.bots.is_empty());
+
+    // 2. User states real goal once with bounded context and explicit intent.
+    let goal = Goal {
+        id: "goal-brief".into(),
+        scope: "brief.write".into(),
+        active: true,
+        allow_proactive: true,
+    };
+    let trigger = Trigger {
+        id: "trig-start".into(),
+        goal_id: "goal-brief".into(),
+        idempotency_key: "idem-goal-1".into(),
+        requested_scope: "brief.write".into(),
+        actionable: true,
+    };
+    let mismatched_target = service.handle_goal_trigger(
+        &goal,
+        "sess-product",
+        &trigger,
+        "Draft the weekly engineering digest",
+        None,
+        None,
+        None,
+        Some(primary_agent),
+    );
+    assert!(matches!(
+        mismatched_target,
+        Err(ServiceError::Conflict { .. })
+    ));
+    let unsupported_parent = service.handle_goal_trigger(
+        &goal,
+        "sess-product",
+        &trigger,
+        "Draft the weekly engineering digest",
+        None,
+        None,
+        Some("run-nonexistent-parent"),
+        None,
+    );
+    assert!(matches!(
+        unsupported_parent,
+        Err(ServiceError::Conflict { .. })
+    ));
+    assert_eq!(server.state.lock().unwrap().dispatch_count, 0);
+
+    let delegated = service
+        .handle_goal_trigger(
+            &goal,
+            "sess-product",
+            &trigger,
+            "Draft the weekly engineering digest",
+            Some("Focus on merged PRs and open blockers"),
+            Some(TaskIntentHint {
+                intent: TaskIntent::New,
+                alias: Some("digest".into()),
+                target_id: None,
+                summary: Some("Weekly digest".into()),
+            }),
+            None,
+            Some(ASSISTANT_ID),
+        )
+        .expect("goal submit");
+    let (parent_run_id, user_task_id) = match delegated {
+        TriggerResult::Delegated { outcome, record } => {
+            assert_eq!(outcome.decision, Decision::ProposeDelegation);
+            (
+                record.refs.task.expect("parent run id"),
+                record.user_task_id.expect("user task id"),
+            )
+        }
+        other => panic!("expected delegation, got {other:?}"),
+    };
+    assert_eq!(user_task_id, "ut-1");
+    {
+        let st = server.state.lock().unwrap();
+        let sent = st.last_submitted_content.as_deref().unwrap_or("");
+        assert!(sent.contains("Draft the weekly engineering digest"));
+        assert!(sent.contains("Focus on merged PRs and open blockers"));
+        assert_eq!(st.last_submitted_intent.as_deref(), Some("new"));
+    }
+
+    // 3. Delegate two child runs under the parent run and verify lineage.
+    let child_one = service
+        .authority()
+        .assign_subagent(&SubagentAssignRequest {
+            session_id: "sess-product".into(),
+            agent_id: primary_agent.clone(),
+            prompt: "Summarize merged PRs".into(),
+            parent_run_id: parent_run_id.clone(),
+            idempotency_key: Some("idem-child-1".into()),
+        })
+        .expect("assign child 1");
+    let child_two = service
+        .authority()
+        .assign_subagent(&SubagentAssignRequest {
+            session_id: "sess-product".into(),
+            agent_id: secondary_agent.clone(),
+            prompt: "Summarize open blockers".into(),
+            parent_run_id: parent_run_id.clone(),
+            idempotency_key: Some("idem-child-2".into()),
+        })
+        .expect("assign child 2");
+    let missing_key = service.authority().assign_subagent(&SubagentAssignRequest {
+        session_id: "sess-product".into(),
+        agent_id: primary_agent.clone(),
+        prompt: "Summarize merged PRs".into(),
+        parent_run_id: parent_run_id.clone(),
+        idempotency_key: None,
+    });
+    assert!(matches!(
+        missing_key,
+        Err(ServiceError::EmptyField("idempotency_key"))
+    ));
+
+    let child_one_replayed = service
+        .authority()
+        .assign_subagent(&SubagentAssignRequest {
+            session_id: "sess-product".into(),
+            agent_id: primary_agent.clone(),
+            prompt: "Summarize merged PRs".into(),
+            parent_run_id: parent_run_id.clone(),
+            idempotency_key: Some("idem-child-1".into()),
+        })
+        .expect("replay child 1");
+    assert_eq!(child_one_replayed.child_id, child_one.child_id);
+    assert_eq!(child_one_replayed.run_id, child_one.run_id);
+    assert_ne!(child_one.child_id, child_two.child_id);
+    assert_ne!(child_one.run_id, child_two.run_id);
+
+    let children = service
+        .authority()
+        .list_run_children(&parent_run_id)
+        .expect("list children");
+    assert_eq!(children.len(), 2);
+
+    // 4. Cancel ONLY the first child; sibling and parent remain untouched.
+    let cancelled_child = service
+        .authority()
+        .cancel_subagent("sess-product", &child_one.child_id, Some("idem-cancel-c1"))
+        .expect("cancel child 1");
+    assert!(cancelled_child.is_confirmed_cancelled());
+    let children_after = service
+        .authority()
+        .list_run_children(&parent_run_id)
+        .expect("list children after cancel");
+    let c2_after = children_after
+        .iter()
+        .find(|c| c.child_id == child_two.child_id)
+        .expect("sibling present");
+    assert_eq!(c2_after.status.as_deref(), Some("running"));
+
+    // 5. Silent follow-up, disabled schedule, and provenance memory update.
+    let before_inbox = service.authority().get_inbox_summary().unwrap().item_count;
+    assert_eq!(before_inbox, 0);
+    let enabled = service
+        .authority()
+        .save_schedule(&ScheduleRequest {
+            id: "digest-paused".into(),
+            name: "Paused Digest".into(),
+            schedule_expr: "0 9 * * 1".into(),
+            prompt: "Check digest".into(),
+            enabled: false,
+        })
+        .expect("save disabled schedule");
+    assert!(!enabled);
+    let mem = service
+        .authority()
+        .update_memory(&MemoryUpdateRequest {
+            action: "remember".into(),
+            content: "Prefer concise bullet summaries".into(),
+            source_event_id: Some("evt-digest-1".into()),
+            supersedes: None,
+        })
+        .expect("memory update");
+    assert_eq!(mem.source_event_id.as_deref(), Some("evt-digest-1"));
+
+    // 6. Quiet no-change trigger emits zero HTTP requests.
+    let reqs_before_quiet = server.state.lock().unwrap().requests;
+    let mut quiet_trigger = trigger;
+    quiet_trigger.actionable = false;
+    let quiet = service
+        .handle_goal_trigger(
+            &goal,
+            "sess-product",
+            &quiet_trigger,
+            "No-op check",
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("quiet outcome");
+    assert!(matches!(quiet, TriggerResult::NoAction { .. }));
+    assert_eq!(server.state.lock().unwrap().requests, reqs_before_quiet);
+
+    // 7. Two independent clients replay via cursor without duplicate dispatch.
+    let verified = service.verify(&parent_run_id).expect("verify parent");
+    assert_eq!(verified.phase, TaskPhase::Verified);
+    assert_eq!(verified.refs.task.as_deref(), Some(parent_run_id.as_str()));
+    let replayed = service
+        .replay_since_cursor("sess-product", None)
+        .expect("replay events");
+    assert_eq!(replayed.len(), 4);
+    assert!(replayed.iter().all(|e| {
+        e.refs.task.as_deref() != Some(parent_run_id.as_str()) || e.phase != TaskPhase::Cancelled
+    }));
+    let parent_event = replayed
+        .iter()
+        .find(|e| e.refs.task.as_deref() == Some(parent_run_id.as_str()))
+        .expect("parent event present");
+    assert_eq!(parent_event.phase, TaskPhase::Verified);
+    let cancelled_event = replayed
+        .iter()
+        .rev()
+        .find(|e| e.child_run_id.as_deref() == Some(child_one.child_id.as_str()))
+        .expect("child-1 cancel event present");
+    assert_eq!(
+        cancelled_event.refs.task.as_deref(),
+        Some(child_one.child_id.as_str())
+    );
+    assert_eq!(
+        cancelled_event.parent_run_id.as_deref(),
+        Some(parent_run_id.as_str())
+    );
+    assert_eq!(cancelled_event.phase, TaskPhase::Cancelled);
+
+    assert_eq!(cli.reconnect(&service, "sess-product").unwrap(), 4);
+    assert_eq!(panel.reconnect(&service, "sess-product").unwrap(), 4);
+    let cli_latest = cli.current_projection().unwrap();
+    let panel_latest = panel.current_projection().unwrap();
+    assert!(cli_latest.shares_identities_with(panel_latest));
+    assert_eq!(
+        cli_latest.refs.task.as_deref(),
+        Some(child_one.child_id.as_str())
+    );
+    assert_eq!(cli_latest.phase, TaskPhase::Cancelled);
+    let c1_after = children_after
+        .iter()
+        .find(|c| c.child_id == child_one.child_id)
+        .expect("cancelled child present");
+    assert_eq!(c1_after.status.as_deref(), Some("cancelled"));
+    assert_eq!(server.state.lock().unwrap().dispatch_count, 1);
+}

@@ -43,6 +43,24 @@ impl fmt::Display for ServiceError {
 
 impl std::error::Error for ServiceError {}
 
+/// `user_task.intent` values for unified task journal coordination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskIntent {
+    New,
+    Resume,
+    Reopen,
+    Correct,
+}
+
+/// Optional `user_task` hint forwarded with a delegation request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TaskIntentHint {
+    pub intent: TaskIntent,
+    pub alias: Option<String>,
+    pub target_id: Option<String>,
+    pub summary: Option<String>,
+}
+
 /// Request forwarded to the upstream authority after a policy proposal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DelegationRequest {
@@ -51,12 +69,25 @@ pub struct DelegationRequest {
     pub trigger_id: String,
     pub idempotency_key: String,
     pub scope: String,
+    pub content: Option<String>,
+    pub context: Option<String>,
+    pub user_task: Option<TaskIntentHint>,
+    pub parent_run_id: Option<String>,
+    pub target_agent_id: Option<String>,
 }
 
 /// Authoritative record returned by the upstream execution boundary.
+///
+/// Distinct identifiers are preserved separately so callers never conflate
+/// `goal` (`refs.goal`), `session` (`refs.session`), `user_task_id`,
+/// execution `run_id` (`refs.task`), `parent_run_id`, `child_run_id`, and
+/// receipt (`refs.receipt`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DelegationRecord {
     pub refs: UpstreamReferences,
+    pub user_task_id: Option<String>,
+    pub parent_run_id: Option<String>,
+    pub child_run_id: Option<String>,
     pub phase: TaskPhase,
     pub idempotency_key: String,
     pub scope: String,
@@ -79,7 +110,7 @@ pub enum TriggerResult {
     },
     Delegated {
         outcome: PolicyOutcome,
-        record: DelegationRecord,
+        record: Box<DelegationRecord>,
     },
 }
 
@@ -137,6 +168,49 @@ impl<A: UpstreamAuthority> PersonalAgentService<A> {
         session_id: &str,
         trigger: &Trigger,
     ) -> Result<TriggerResult, ServiceError> {
+        self.handle_trigger_inner(goal, session_id, trigger, None, None, None, None, None)
+    }
+
+    /// Evaluate a trigger carrying caller-supplied goal content, bounded
+    /// context, optional `user_task` intent, parent run lineage, and target
+    /// agent selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_goal_trigger(
+        &mut self,
+        goal: &Goal,
+        session_id: &str,
+        trigger: &Trigger,
+        content: &str,
+        context: Option<&str>,
+        user_task: Option<TaskIntentHint>,
+        parent_run_id: Option<&str>,
+        target_agent_id: Option<&str>,
+    ) -> Result<TriggerResult, ServiceError> {
+        require_non_empty("content", content)?;
+        self.handle_trigger_inner(
+            goal,
+            session_id,
+            trigger,
+            Some(content),
+            context,
+            user_task,
+            parent_run_id,
+            target_agent_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_trigger_inner(
+        &mut self,
+        goal: &Goal,
+        session_id: &str,
+        trigger: &Trigger,
+        content: Option<&str>,
+        context: Option<&str>,
+        user_task: Option<TaskIntentHint>,
+        parent_run_id: Option<&str>,
+        target_agent_id: Option<&str>,
+    ) -> Result<TriggerResult, ServiceError> {
         require_non_empty("goal.id", &goal.id)?;
         require_non_empty("session_id", session_id)?;
         require_non_empty("trigger.id", &trigger.id)?;
@@ -154,9 +228,17 @@ impl<A: UpstreamAuthority> PersonalAgentService<A> {
             trigger_id: trigger.id.clone(),
             idempotency_key: trigger.idempotency_key.clone(),
             scope: trigger.requested_scope.clone(),
+            content: content.map(str::to_string),
+            context: context.map(str::to_string),
+            user_task,
+            parent_run_id: parent_run_id.map(str::to_string),
+            target_agent_id: target_agent_id.map(str::to_string),
         };
         let record = self.authority.submit_delegation(&request)?;
-        Ok(TriggerResult::Delegated { outcome, record })
+        Ok(TriggerResult::Delegated {
+            outcome,
+            record: Box::new(record),
+        })
     }
 
     pub fn verify(&mut self, task_id: &str) -> Result<DelegationRecord, ServiceError> {
