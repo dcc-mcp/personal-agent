@@ -1,0 +1,52 @@
+# Architecture and readiness
+
+The initial crate is a dependency-free candidate contract for optional product
+policy and client projections. It is not an implementation of the CueMesh
+protocol and does not advertise a working adapter.
+
+## Boundaries
+
+- Personal Agent owns product policy such as preferences, goals and whether
+  a proactive suggestion should be proposed. A policy decision is not
+  authorization. Quiet/no action is the default.
+- CueMesh 0.18.0 is the target for the integration adapter and is the sole
+  scheduler, executor, event stream, durable store, memory and permission
+  authority. Use its published interface and upstream-issued identities.
+- Independent client surfaces consume shared references and projections.
+  Displayed state must not manufacture execution, permissions or receipts.
+- Future service admission must authenticate and scope the caller, use
+  upstream cancellation/reconnection/idempotency semantics, and preserve
+  durable outcomes. No host-specific runtime or automatic model access is
+  provided by this scaffold.
+
+## Feature-selective contracts
+
+| Cargo feature | Candidate local contract |
+|---|---|
+| none (default) | Target upstream version metadata only |
+| policy | Quiet-by-default product decision type |
+| projection | Upstream identity references for client views |
+
+No feature can launch a task, contact an account, configure a model, or
+enable permissions. The crate is marked unpublished until integration is
+verified. No release publishing workflow is enabled.
+
+## Acceptance before readiness
+
+1. Pin and consume the actual released CueMesh interface, then prove an
+   authenticated, scoped service adapter with disposable fixtures.
+2. Two independent client surfaces must share actual upstream goal, session,
+   task and receipt identities; no local duplicate authority.
+3. From a goal, exercise trigger, scoped decision, delegation and verified
+   result, plus quiet/no-action outcomes.
+4. Verify permission denial, cancellation, reconnection and duplicate
+   delivery without duplicate execution; separate verified results from
+   candidate projections.
+5. Document supported targets and run the real client integration before
+   enabling a package or release workflow.
+
+Current CI validates the minimal library and both independent feature
+configurations on Linux and Windows. There is no native macOS artifact or
+host support claim; add the appropriate native gate before advertising or
+publishing a supported target. Release Please manifests are preparation
+only, not authorization to publish a first release.

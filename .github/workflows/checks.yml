@@ -1,0 +1,41 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  contract:
+    uses: dcc-mcp/.github/.github/workflows/repo-contract.yml@main
+    with:
+      profile: strict
+
+  toolchain:
+    uses: dcc-mcp/.github/.github/workflows/vx-just-toolchain.yml@main
+
+  check:
+    name: Workspace (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: vx-org/vx@b642d13c7df30fba2f90bb4b3a71b880553e9dab
+        with:
+          version: "0.9.40"
+          setup: "true"
+      - run: vx just check
