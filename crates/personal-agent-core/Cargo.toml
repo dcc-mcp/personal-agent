@@ -14,6 +14,7 @@ categories = ["api-bindings"]
 default = []
 policy = []
 projection = []
+voice = []
 service = ["policy", "projection"]
 http-adapter = ["service"]
 

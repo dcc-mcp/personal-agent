@@ -31,3 +31,8 @@ mod http_wire;
 /// Opt-in synchronous HTTP authority adapter for an isolated loopback CueMesh service.
 #[cfg(feature = "http-adapter")]
 pub mod http_adapter;
+
+/// Surface-neutral voice hygiene, audio conditioning, custom instructions, and
+/// live-call session contracts shared by Desktop and Skydive clients.
+#[cfg(feature = "voice")]
+pub mod voice;
