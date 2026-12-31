@@ -34,6 +34,7 @@ memory, and permission authority.
 | none (default) | Target upstream version metadata only |
 | policy | Quiet-by-default product decision and scoped trigger evaluation |
 | projection | Upstream identity references and surface projection views |
+| voice | Zero-dependency surface-neutral voice hygiene, script-drift detection, speech audio conditioning (noise gate + AGC), 32 KiB user Custom Instructions, bounded session-window tracker, and live-call rejection/effort contracts shared by Desktop and Skydive clients |
 | service | Thin service facade over `UpstreamAuthority` plus two disposable client adapters (`cli`, `panel`) |
 | http-adapter | Opt-in synchronous HTTP/1.1 loopback adapter implementing `UpstreamAuthority` against CueMesh `v0.19.0` personal, schedule-revision (`expected_revision`), notification, user-task, discovery (`agents`/`runtimes`/`bots`), subagent (`assign`/`children`/`cancel`), and memory update endpoints (zero extra dependencies; fails closed with `UnsupportedCapability` before conditional schedule `POST` on legacy `v0.18.0` or authorities lacking capability/numeric-revision evidence; unconditional writes and runs remain allowed) |
 
