@@ -46,7 +46,7 @@ impl UpstreamAuthority for FailClosedAuthority {
 }
 
 fn main() {
-    assert_eq!(CUEMESH_TARGET_VERSION, "0.18.0");
+    assert_eq!(CUEMESH_TARGET_VERSION, "0.19.0");
     let goal = Goal {
         id: "goal-daily-brief".into(),
         scope: "calendar.read".into(),

@@ -5,8 +5,8 @@
 //! store, and permission authority.
 #![forbid(unsafe_code)]
 
-/// Target release for a future live integration adapter; not a connected service.
-pub const CUEMESH_TARGET_VERSION: &str = "0.18.0";
+/// Target released CueMesh authority version for the integration adapter.
+pub const CUEMESH_TARGET_VERSION: &str = "0.19.0";
 
 /// Product policy describes whether to propose an action. It is not a grant.
 #[cfg(feature = "policy")]

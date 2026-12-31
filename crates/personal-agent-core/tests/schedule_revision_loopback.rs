@@ -2,8 +2,8 @@
 //!
 //! NOTE: These tests run against an in-process synthetic HTTP/1.1 loopback
 //! server simulating both legacy CueMesh `v0.18.0` (no `revision`) and the
-//! verified CueMesh `#337` candidate schedule revision contract. They do NOT
-//! launch a real CueMesh binary or claim published `v0.19.0` compatibility.
+//! released CueMesh `v0.19.0` conditional schedule revision contract. They do
+//! NOT launch a real CueMesh binary and are not production acceptance evidence.
 #![cfg(feature = "http-adapter")]
 
 use std::collections::BTreeMap;

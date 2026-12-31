@@ -1,23 +1,26 @@
 # Architecture and readiness
 
-The initial crate is a dependency-free candidate contract for optional product
-policy and client projections. It is not an implementation of the CueMesh
-protocol and does not advertise a working adapter.
+`personal-agent-core` is a dependency-free Rust contract library for optional
+product policy and client projections targeting released CueMesh `v0.19.0`.
+CueMesh remains the sole scheduler, executor, durable store, event stream,
+memory, and permission authority.
 
 ## Boundaries
 
 - Personal Agent owns product policy such as preferences, goals and whether
   a proactive suggestion should be proposed. A policy decision is not
   authorization. Quiet/no action is the default.
-- CueMesh 0.18.0 is the target for the integration adapter and is the sole
-  scheduler, executor, event stream, durable store, memory and permission
+- CueMesh 0.19.0 is the released target for the integration adapter and is the
+  sole scheduler, executor, event stream, durable store, memory and permission
   authority. Use its published interface and upstream-issued identities.
+  Legacy CueMesh 0.18.0 or undeclared authorities fail closed with
+  `ServiceError::UnsupportedCapability` before any conditional schedule `POST`.
 - Independent client surfaces consume shared references and projections.
   Displayed state must not manufacture execution, permissions or receipts.
 - Future service admission must authenticate and scope the caller, use
   upstream cancellation/reconnection/idempotency semantics, and preserve
   durable outcomes. No host-specific runtime or automatic model access is
-  provided by this scaffold.
+  provided by this library.
 
 ## Feature-selective contracts
 
@@ -27,7 +30,7 @@ protocol and does not advertise a working adapter.
 | policy | Quiet-by-default product decision and scoped trigger evaluation |
 | projection | Upstream identity references and surface projection views |
 | service | Thin service facade over `UpstreamAuthority` plus two disposable client adapters (`cli`, `panel`) |
-| http-adapter | Opt-in synchronous HTTP/1.1 loopback adapter implementing `UpstreamAuthority` against CueMesh `v0.18.0` personal, user-task, discovery (`agents`/`runtimes`/`bots`), subagent (`assign`/`children`/`cancel`), and memory update endpoints (zero extra dependencies) |
+| http-adapter | Opt-in synchronous HTTP/1.1 loopback adapter implementing `UpstreamAuthority` against CueMesh `v0.19.0` personal, schedule-revision (`expected_revision`), notification, user-task, discovery (`agents`/`runtimes`/`bots`), subagent (`assign`/`children`/`cancel`), and memory update endpoints (zero extra dependencies; fails closed with `UnsupportedCapability` on legacy `v0.18.0` before `POST`) |
 
 No default feature can launch a live task, contact an account, configure a
 model, or enable permissions. When the opt-in `http-adapter` feature is
@@ -37,11 +40,10 @@ related control/read/discovery/subagent requests to that loopback server.
 Acceptance tests in `service_acceptance.rs` use an isolated in-memory fixture
 authority. Tests in `http_adapter_loopback.rs` and
 `product_acceptance_loopback.rs` use in-process **protocol-simulation loopback
-servers** rather than an official `cuemesh-v0.18.0` binary; live binary
+servers** rather than an official CueMesh binary; SDK-level live binary
 end-to-end verification and the Desktop native host consumer stage remain
-separate gates before claiming live integration readiness. The crate is marked
-unpublished until live integration is verified. No release publishing workflow
-is enabled.
+separate gates before enabling crate publishing. The crate stays
+`publish = false` until release gates pass.
 
 ## Acceptance before readiness
 
