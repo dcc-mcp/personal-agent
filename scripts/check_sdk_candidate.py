@@ -14,7 +14,10 @@ TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+)-candidate\.(\d+)$")
 
 
 def run(*args: str) -> str:
-    return subprocess.check_output(args, text=True).strip()
+    result = subprocess.run(args, text=True, capture_output=True)
+    if result.returncode != 0:
+        raise SystemExit(f"command failed: {args}: {result.stderr.strip()}")
+    return result.stdout.strip()
 
 
 def main() -> int:
@@ -39,7 +42,7 @@ def main() -> int:
     if "publish = false" not in crate:
         raise SystemExit("candidate crate must stay publish = false")
 
-    if run("git", "rev-parse", f"refs/tags/{args.tag}^{{commit}}") != run("git", "rev-parse", "HEAD"):
+    if run("git", "rev-parse", f"refs/tags/{args.tag}^0") != run("git", "rev-parse", "HEAD"):
         raise SystemExit("tag does not resolve to the checked-out commit")
 
     status = run("git", "status", "--porcelain")
