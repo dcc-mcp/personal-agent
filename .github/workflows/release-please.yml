@@ -1,0 +1,55 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: personal-agent-sdk-version
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Complete merged version PRs without publishing a release
+        env:
+          GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          merged="$(gh pr list --repo "${GITHUB_REPOSITORY}" --base main --state merged --label "autorelease: pending" --json number,mergeCommit)"
+          [ "$(echo "$merged" | jq 'length')" -gt 0 ] || exit 0
+          gh label create "autorelease: tagged" --repo "${GITHUB_REPOSITORY}" --force \
+            --color 0e8a16 --description "Release baseline recorded without publishing a GitHub release" >/dev/null
+          echo "$merged" | jq -c '.[]' | while read -r pr; do
+            number="$(echo "$pr" | jq -r '.number')"
+            sha="$(echo "$pr" | jq -r '.mergeCommit.oid')"
+            [ -n "$sha" ] && [ "$sha" != "null" ] || continue
+            version="$(gh api "repos/${GITHUB_REPOSITORY}/contents/.release-please-manifest.json?ref=${sha}" --jq '.content | @base64d | fromjson | .["."]')"
+            tag="personal-agent-v${version}"
+            if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+              gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+                -f ref="refs/tags/${tag}" \
+                -f sha="${sha}" >/dev/null
+            fi
+            gh pr edit "$number" --repo "${GITHUB_REPOSITORY}" \
+              --remove-label "autorelease: pending" \
+              --add-label "autorelease: tagged"
+          done
+
+      - name: Open or update the version PR
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
+          skip-github-release: true
+          target-branch: main
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json

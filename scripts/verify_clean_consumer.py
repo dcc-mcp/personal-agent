@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Link and call a staged candidate SDK from a clean external Rust workspace."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+)-candidate\.(\d+)$")
+
+MAIN_RS = r'''
+use personal_agent_core::http_adapter::{CueMeshHttpAuthority, HttpAdapterConfig, NotificationMode};
+use personal_agent_core::policy::{Decision, Goal, RevisionedGoal, RevisionedTrigger, Trigger, evaluate, evaluate_revisioned};
+use personal_agent_core::projection::{TaskPhase, UpstreamReferences};
+use personal_agent_core::service::{PersonalAgentService, UpstreamAuthority};
+use personal_agent_core::CUEMESH_TARGET_VERSION;
+
+struct FailClosedAuthority;
+
+impl UpstreamAuthority for FailClosedAuthority {
+    fn submit_delegation(
+        &mut self,
+        _: &personal_agent_core::service::DelegationRequest,
+    ) -> Result<personal_agent_core::service::DelegationRecord, personal_agent_core::service::ServiceError> {
+        Err(personal_agent_core::service::ServiceError::Unauthorized { reason: "no live authority".into() })
+    }
+    fn verify_result(&mut self, _: &str) -> Result<personal_agent_core::service::DelegationRecord, personal_agent_core::service::ServiceError> {
+        Err(personal_agent_core::service::ServiceError::TaskNotFound { task_id: "none".into() })
+    }
+    fn cancel_task(&mut self, _: &str) -> Result<personal_agent_core::service::DelegationRecord, personal_agent_core::service::ServiceError> {
+        Err(personal_agent_core::service::ServiceError::TaskNotFound { task_id: "none".into() })
+    }
+    fn snapshot_session(&self, _: &str) -> Result<personal_agent_core::service::SessionSnapshot, personal_agent_core::service::ServiceError> {
+        Err(personal_agent_core::service::ServiceError::SessionNotFound { session_id: "none".into() })
+    }
+    fn events_since(&self, _: &str, _: u64) -> Result<Vec<personal_agent_core::service::DelegationRecord>, personal_agent_core::service::ServiceError> {
+        Err(personal_agent_core::service::ServiceError::SessionNotFound { session_id: "none".into() })
+    }
+}
+
+fn main() {
+    assert_eq!(CUEMESH_TARGET_VERSION, "0.18.0");
+    let goal = Goal {
+        id: "goal-daily-brief".into(),
+        scope: "calendar.read".into(),
+        active: true,
+        allow_proactive: true,
+    };
+    let trigger = Trigger {
+        id: "trig-1".into(),
+        goal_id: goal.id.clone(),
+        idempotency_key: "idem-1".into(),
+        requested_scope: goal.scope.clone(),
+        actionable: true,
+    };
+    assert_eq!(evaluate(&goal, &trigger).decision, Decision::ProposeDelegation);
+    let revisioned = RevisionedGoal { goal: goal.clone(), revision: 2 };
+    let stale = RevisionedTrigger { trigger: trigger.clone(), target_revision: 1, evidence: None };
+    assert_eq!(evaluate_revisioned(&revisioned, &stale).decision, Decision::NoAction);
+
+    let refs = UpstreamReferences {
+        goal: goal.id.clone(),
+        session: "sess-1".into(),
+        task: None,
+        receipt: None,
+    };
+    assert_eq!(refs.task, None);
+    assert_eq!(TaskPhase::Idle, TaskPhase::Idle);
+
+    let mut config = HttpAdapterConfig::loopback("http://127.0.0.1:4310", "agent-personal", "candidate-token");
+    config.notification = NotificationMode::Silent;
+    let authority = CueMeshHttpAuthority::new(config).expect("loopback config validates");
+    assert!(format!("{authority:?}").contains("[redacted]"));
+
+    let mut service = PersonalAgentService::new(FailClosedAuthority);
+    assert!(service.handle_trigger(&goal, "sess-1", &trigger).is_err());
+    println!("clean consumer verified against candidate SDK");
+}
+'''
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--artifact", required=True)
+    parser.add_argument("--checksums", required=True)
+    args = parser.parse_args()
+
+    archive = Path(args.artifact)
+    if not archive.is_file():
+        raise SystemExit(f"missing artifact: {archive}")
+    lines = Path(args.checksums).read_text(encoding="utf-8").splitlines()
+    expected = next((line.split()[0] for line in lines if line.strip().endswith(archive.name)), None)
+    if not expected:
+        raise SystemExit(f"no checksum entry for {archive.name}")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if digest != expected:
+        raise SystemExit(f"checksum mismatch: {digest} != {expected}")
+
+    with tarfile.open(archive, "r:gz") as tar:
+        members = tar.getnames()
+        root = members[0].split("/")[0]
+        match = TAG_RE.match("v" + root.removeprefix("personal-agent-core-"))
+        if not match:
+            raise SystemExit(f"unexpected archive root: {root}")
+        version = match.group(1)
+        with tempfile.TemporaryDirectory(prefix="pa-consumer-") as tmp:
+            tar.extractall(tmp, filter="data")
+            sdk = Path(tmp) / root / "crates/personal-agent-core"
+            consumer = Path(tmp) / "consumer"
+            (consumer / "src").mkdir(parents=True)
+            (consumer / "Cargo.toml").write_text(
+                "[package]\n"
+                "name = \"clean-consumer\"\n"
+                "version = \"0.0.0\"\n"
+                "edition = \"2024\"\n\n"
+                "[dependencies]\n"
+                f"personal-agent-core = {{ path = \"{sdk.as_posix()}\", features = [\"http-adapter\"] }}\n",
+                encoding="utf-8",
+            )
+            (consumer / "src/main.rs").write_text(MAIN_RS, encoding="utf-8")
+            toolchain = Path(tmp) / root / "rust-toolchain.toml"
+            if not toolchain.is_file():
+                raise SystemExit(f"missing pinned rust-toolchain.toml in staged archive: {toolchain}")
+            shutil.copyfile(toolchain, consumer / "rust-toolchain.toml")
+            subprocess.check_call(["cargo", "run", "--offline"], cwd=consumer)
+            print(f"clean consumer verified for {version}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
