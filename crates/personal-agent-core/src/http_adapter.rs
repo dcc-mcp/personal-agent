@@ -668,9 +668,17 @@ impl CueMeshHttpAuthority {
 
     /// Persist a schedule with optional optimistic-concurrency revision checking.
     ///
+    /// When `expected_revision` is `Some(_)`, performs a read-only capability
+    /// check (`GET /api/v1/runtime`, falling back to `GET .../schedules` when
+    /// the flag is absent) **before** sending any `POST`. Legacy or unknown
+    /// authorities (including an empty schedule list without an explicit
+    /// `features.schedule_expected_revision: true` flag) fail closed with
+    /// [`ServiceError::UnsupportedCapability`] and `applied_id: None` — zero
+    /// conditional writes are sent.
+    ///
     /// Maps HTTP `409` with numeric `revision` to [`ServiceError::RevisionConflict`].
-    /// If `expected_revision` is `Some(_)` and an older server returns HTTP `200`
-    /// without a numeric `revision` for the saved schedule, returns
+    /// If a server unexpectedly passes preflight yet returns HTTP `200` without
+    /// a numeric `revision` for the saved schedule, returns
     /// [`ServiceError::UnsupportedCapability`] with `applied_id: Some(schedule.id)`.
     /// Because the server returned HTTP `200`, the write **may already have been
     /// applied**; callers must inspect upstream state via [`Self::list_schedules`]
@@ -684,6 +692,10 @@ impl CueMeshHttpAuthority {
         require_non_empty("schedule.name", &schedule.name)?;
         require_non_empty("schedule.schedule_expr", &schedule.schedule_expr)?;
         require_non_empty("schedule.prompt", &schedule.prompt)?;
+
+        if expected_revision.is_some() {
+            self.ensure_schedule_revision_support(&schedule.id)?;
+        }
 
         let mut payload = BTreeMap::new();
         payload.insert("id".into(), JsonValue::String(schedule.id.clone()));
@@ -741,18 +753,25 @@ impl CueMeshHttpAuthority {
     /// `POST /api/v1/personal/{agent_id}/schedules/{sched_id}/run`.
     ///
     /// Preserves disabled-state manual `run-now` semantics. When
-    /// `expected_revision` is supplied, stale revisions map HTTP `409` to
-    /// [`ServiceError::RevisionConflict`]. If an older server returns HTTP `200`
-    /// without a numeric `revision`, returns [`ServiceError::UnsupportedCapability`]
-    /// with `applied_id: Some(run_id)`. Because the server returned HTTP `200`,
-    /// the run **may already have started**; callers must inspect it via
-    /// [`Self::get_run`] rather than retrying blindly.
+    /// `expected_revision` is supplied, performs a read-only capability check
+    /// **before** sending any `POST` so legacy or unknown authorities fail
+    /// closed with [`ServiceError::UnsupportedCapability`] and `applied_id: None`
+    /// (zero runs started). Stale revisions map HTTP `409` to
+    /// [`ServiceError::RevisionConflict`]. If a server unexpectedly passes
+    /// preflight yet returns HTTP `200` without a numeric `revision`, returns
+    /// [`ServiceError::UnsupportedCapability`] with `applied_id: Some(run_id)`.
+    /// Because the server returned HTTP `200`, the run **may already have
+    /// started**; callers must inspect it via [`Self::get_run`] rather than
+    /// retrying blindly.
     pub fn run_schedule_now(
         &self,
         sched_id: &str,
         expected_revision: Option<u64>,
     ) -> Result<ScheduleRunReceipt, ServiceError> {
         require_non_empty("sched_id", sched_id)?;
+        if expected_revision.is_some() {
+            self.ensure_schedule_revision_support(sched_id)?;
+        }
         let body = expected_revision.map(|expected| {
             let mut payload = BTreeMap::new();
             payload.insert("expected_revision".into(), JsonValue::UInt(expected));
@@ -793,6 +812,67 @@ impl CueMeshHttpAuthority {
             run_id,
             revision,
             run_count,
+        })
+    }
+
+    /// Read-only preflight verifying that the upstream authority supports
+    /// conditional `expected_revision` schedule operations before any `POST`.
+    ///
+    /// Never infers capability from a version string alone. Checks
+    /// `GET /api/v1/runtime` for an explicit `features.schedule_expected_revision`
+    /// boolean first; if the flag is absent (or `/api/v1/runtime` returns `404`),
+    /// falls back to `GET /api/v1/personal/{agent_id}/schedules` and requires
+    /// observed numeric `revision` values (failing closed on an empty list).
+    fn ensure_schedule_revision_support(&self, schedule_id: &str) -> Result<(), ServiceError> {
+        match self.request_json("GET", "/api/v1/runtime", None, None, None) {
+            Ok(runtime) => {
+                match runtime
+                    .get("features")
+                    .and_then(|features| features.get("schedule_expected_revision"))
+                    .and_then(JsonValue::as_bool)
+                {
+                    Some(true) => return Ok(()),
+                    Some(false) => {
+                        return Err(ServiceError::UnsupportedCapability {
+                            capability: "schedule.expected_revision",
+                            reason: "authority runtime explicitly reported `features.schedule_expected_revision = false`; refusing conditional request before mutation".into(),
+                            applied_id: None,
+                        });
+                    }
+                    None => {}
+                }
+            }
+            Err(ServiceError::TaskNotFound { .. }) => {}
+            Err(err) => return Err(err),
+        }
+
+        let schedules = self.list_schedules()?;
+        if schedules.is_empty() {
+            return Err(ServiceError::UnsupportedCapability {
+                capability: "schedule.expected_revision",
+                reason: "authority did not advertise `features.schedule_expected_revision` and schedule list is empty; refusing conditional request before mutation".into(),
+                applied_id: None,
+            });
+        }
+        if let Some(existing) = schedules.iter().find(|record| record.id == schedule_id) {
+            if existing.revision.is_some() {
+                return Ok(());
+            }
+            return Err(ServiceError::UnsupportedCapability {
+                capability: "schedule.expected_revision",
+                reason: format!(
+                    "authority omitted numeric `revision` for schedule `{schedule_id}`; refusing conditional request before mutation"
+                ),
+                applied_id: None,
+            });
+        }
+        if schedules.iter().all(|record| record.revision.is_some()) {
+            return Ok(());
+        }
+        Err(ServiceError::UnsupportedCapability {
+            capability: "schedule.expected_revision",
+            reason: "authority omitted numeric `revision` in existing schedule records; refusing conditional request before mutation".into(),
+            applied_id: None,
         })
     }
 

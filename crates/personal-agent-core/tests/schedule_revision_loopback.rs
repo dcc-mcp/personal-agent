@@ -45,12 +45,15 @@ struct SimRun {
 
 struct SimState {
     legacy_mode: bool,
+    advertise_schedule_revision: Option<bool>,
+    omit_revision_in_post_response: bool,
     schedules: BTreeMap<String, SimSchedule>,
     runs: BTreeMap<String, SimRun>,
     by_idempotency: BTreeMap<String, String>,
     inbox_items: Vec<String>,
     next_run: u64,
     auto_dispatches: usize,
+    conditional_post_count: usize,
 }
 
 struct SimServer {
@@ -62,17 +65,25 @@ struct SimServer {
 
 impl SimServer {
     fn start(legacy_mode: bool) -> Self {
+        let advertise = if legacy_mode { None } else { Some(true) };
+        Self::start_with_capability(legacy_mode, advertise)
+    }
+
+    fn start_with_capability(legacy_mode: bool, advertise_schedule_revision: Option<bool>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("local addr");
         let state = Arc::new(Mutex::new(SimState {
             legacy_mode,
+            advertise_schedule_revision,
+            omit_revision_in_post_response: false,
             schedules: BTreeMap::new(),
             runs: BTreeMap::new(),
             by_idempotency: BTreeMap::new(),
             inbox_items: Vec::new(),
             next_run: 0,
             auto_dispatches: 0,
+            conditional_post_count: 0,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let server_state = Arc::clone(&state);
@@ -174,8 +185,20 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
 
     let mut st = state.lock().expect("lock state");
 
+    if method == "GET" && target == "/api/v1/runtime" {
+        let features = match st.advertise_schedule_revision {
+            Some(flag) => format!(r#"{{"schedule_expected_revision":{flag}}}"#),
+            None => r#"{"dsh_profiles":true}"#.to_string(),
+        };
+        let resp = format!(
+            r#"{{"product":"CueMesh","version":"0.18.0","api_version":"v1","features":{features}}}"#
+        );
+        write_response(stream, 200, &resp);
+        return;
+    }
+
     if method == "GET" && target == schedules_path {
-        let json = schedules_json(&st);
+        let json = schedules_json(&st, st.legacy_mode);
         write_response(stream, 200, &json);
         return;
     }
@@ -187,6 +210,9 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
         let prompt = extract_json_string(&body_str, "prompt").unwrap_or_default();
         let enabled = extract_json_bool(&body_str, "enabled").unwrap_or(false);
         let expected_rev = extract_json_u64(&body_str, "expected_revision");
+        if expected_rev.is_some() {
+            st.conditional_post_count += 1;
+        }
 
         if !st.legacy_mode {
             if let Some(existing) = st.schedules.get(&id) {
@@ -239,7 +265,7 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
             );
         }
 
-        let json = schedules_json(&st);
+        let json = schedules_json(&st, st.legacy_mode || st.omit_revision_in_post_response);
         let resp = format!(r#"{{"ok":true,"schedules":{}}}"#, extract_array(&json));
         write_response(stream, 200, &resp);
         return;
@@ -248,6 +274,9 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
     if method == "POST" && target.starts_with(&run_prefix) && target.ends_with("/run") {
         let sched_id = &target[run_prefix.len()..target.len() - "/run".len()];
         let expected_rev = extract_json_u64(&body_str, "expected_revision");
+        if expected_rev.is_some() {
+            st.conditional_post_count += 1;
+        }
 
         let current_rev = {
             let Some(sched) = st.schedules.get(sched_id) else {
@@ -286,7 +315,7 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
             sched.last_run_id = Some(run_id.clone());
             sched.run_count += 1;
         }
-        let json = schedules_json(&st);
+        let json = schedules_json(&st, st.legacy_mode || st.omit_revision_in_post_response);
         let resp = format!(
             r#"{{"ok":true,"run_id":"{run_id}","user_task_id":"{user_task_id}","schedules":{}}}"#,
             extract_array(&json)
@@ -364,12 +393,12 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
     write_response(stream, 404, r#"{"error":"route not found"}"#);
 }
 
-fn schedules_json(st: &SimState) -> String {
+fn schedules_json(st: &SimState, omit_revision: bool) -> String {
     let entries: Vec<String> = st
         .schedules
         .values()
         .map(|s| {
-            let rev_field = if st.legacy_mode {
+            let rev_field = if omit_revision {
                 String::new()
             } else {
                 format!(r#","revision":{}"#, s.revision)
@@ -477,6 +506,21 @@ fn legacy_server_without_revision_fails_closed_for_conditional_writes() {
     let server = SimServer::start(true);
     let client = make_client(&server.base_url, VALID_TOKEN);
 
+    // Conditional create against an empty legacy server fails closed before any POST.
+    let err = client
+        .save_schedule_checked(&sample_schedule("sched_empty", "v1", false), Some(0))
+        .expect_err("conditional create on empty legacy server must fail closed");
+    assert!(matches!(
+        err,
+        ServiceError::UnsupportedCapability {
+            capability: "schedule.expected_revision",
+            applied_id: None,
+            ..
+        }
+    ));
+    assert_eq!(server.state.lock().expect("lock").conditional_post_count, 0);
+    assert!(client.list_schedules().expect("list schedules").is_empty());
+
     // Unconditional save succeeds against legacy v0.18.0-shaped server,
     // and missing revision is preserved as None (never fabricated as 1).
     let saved = client
@@ -488,65 +532,155 @@ fn legacy_server_without_revision_fails_closed_for_conditional_writes() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].revision, None);
 
-    // Conditional save against legacy server returning HTTP 200 without numeric revision
-    // returns UnsupportedCapability carrying applied_id so callers know the write may
-    // already have been persisted and must inspect state rather than retrying blindly.
+    // Conditional save against legacy server fails closed in read-only preflight:
+    // zero conditional POSTs are sent and original prompt/revision/run_count stay unchanged.
     let err = client
         .save_schedule_checked(&sample_schedule("sched_legacy", "v2", false), Some(1))
         .expect_err("conditional save must fail closed on legacy server");
-    match err {
+    assert!(matches!(
+        err,
         ServiceError::UnsupportedCapability {
-            capability,
-            applied_id,
+            capability: "schedule.expected_revision",
+            applied_id: None,
             ..
-        } => {
-            assert_eq!(capability, "schedule.expected_revision");
-            assert_eq!(applied_id.as_deref(), Some("sched_legacy"));
         }
-        other => panic!("expected UnsupportedCapability, got {other:?}"),
-    }
+    ));
 
-    // Conditional run-now also returns UnsupportedCapability with the started run_id
-    // in applied_id so callers can inspect the run instead of triggering a duplicate.
+    // Conditional run-now also fails closed before any POST (zero runs started).
     let err = client
         .run_schedule_now("sched_legacy", Some(1))
         .expect_err("conditional run-now must fail closed on legacy server");
+    assert!(matches!(
+        err,
+        ServiceError::UnsupportedCapability {
+            capability: "schedule.expected_revision",
+            applied_id: None,
+            ..
+        }
+    ));
+
+    assert_eq!(server.state.lock().expect("lock").conditional_post_count, 0);
+    let after_refusal = client.list_schedules().expect("list after refusal");
+    assert_eq!(after_refusal[0].prompt, "v1");
+    assert_eq!(after_refusal[0].revision, None);
+    assert_eq!(after_refusal[0].run_count, Some(0));
+    assert_eq!(after_refusal[0].last_run_id, None);
+
+    // Separate unconditional manual run-now stays backward compatible.
+    let run = client
+        .run_schedule_now("sched_legacy", None)
+        .expect("unconditional run-now on legacy server");
+    assert_eq!(run.revision, None);
+    assert_eq!(run.run_count, Some(1));
+}
+
+#[test]
+fn unknown_and_explicit_false_capability_fail_closed_without_post() {
+    // Unknown capability (no runtime flag) on an empty list refuses conditional create.
+    let unknown_server = SimServer::start_with_capability(false, None);
+    let unknown_client = make_client(&unknown_server.base_url, VALID_TOKEN);
+    let err = unknown_client
+        .save_schedule_checked(&sample_schedule("sched_new", "v1", false), Some(0))
+        .expect_err("empty list without capability flag must fail closed");
+    assert!(matches!(
+        err,
+        ServiceError::UnsupportedCapability {
+            capability: "schedule.expected_revision",
+            applied_id: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        unknown_server
+            .state
+            .lock()
+            .expect("lock")
+            .conditional_post_count,
+        0
+    );
+
+    // Once existing schedules expose numeric revision, conditional edits and 409 work.
+    let seeded = unknown_client
+        .save_schedule_checked(&sample_schedule("sched_new", "v1", false), None)
+        .expect("unconditional seed");
+    assert_eq!(seeded.revision, Some(1));
+    let stale = unknown_client
+        .save_schedule_checked(&sample_schedule("sched_new", "stale", false), Some(99))
+        .expect_err("stale write must conflict");
+    assert!(matches!(
+        stale,
+        ServiceError::RevisionConflict {
+            expected: 99,
+            current: 1,
+            ..
+        }
+    ));
+
+    // Explicit false flag fails closed even when schedules carry numeric revision.
+    let disabled_cap_server = SimServer::start_with_capability(false, Some(false));
+    let disabled_cap_client = make_client(&disabled_cap_server.base_url, VALID_TOKEN);
+    disabled_cap_client
+        .save_schedule_checked(&sample_schedule("sched_cap_off", "v1", false), None)
+        .expect("seed schedule");
+    let err = disabled_cap_client
+        .save_schedule_checked(&sample_schedule("sched_cap_off", "v2", false), Some(1))
+        .expect_err("explicit false capability must fail closed");
+    assert!(matches!(
+        err,
+        ServiceError::UnsupportedCapability {
+            capability: "schedule.expected_revision",
+            applied_id: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        disabled_cap_server
+            .state
+            .lock()
+            .expect("lock")
+            .conditional_post_count,
+        0
+    );
+}
+
+#[test]
+fn unexpected_missing_revision_on_http_200_preserves_applied_id() {
+    let server = SimServer::start(false);
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .omit_revision_in_post_response = true;
+    let client = make_client(&server.base_url, VALID_TOKEN);
+
+    // Preflight passes because the server advertises capability, yet POST 200 omits revision.
+    let err = client
+        .save_schedule_checked(&sample_schedule("sched_uncertain", "v1", false), Some(0))
+        .expect_err("missing revision in POST 200 must return UnsupportedCapability");
+    assert!(matches!(
+        err,
+        ServiceError::UnsupportedCapability {
+            capability: "schedule.expected_revision",
+            applied_id: Some(ref id),
+            ..
+        } if id == "sched_uncertain"
+    ));
+
+    let err = client
+        .run_schedule_now("sched_uncertain", Some(1))
+        .expect_err("missing revision in run-now 200 must preserve applied_id");
     let started_run_id = match err {
         ServiceError::UnsupportedCapability {
-            capability,
-            applied_id,
+            capability: "schedule.expected_revision",
+            applied_id: Some(id),
             ..
-        } => {
-            assert_eq!(capability, "schedule.expected_revision");
-            applied_id.expect("started run_id must be preserved in applied_id")
-        }
-        other => panic!("expected UnsupportedCapability, got {other:?}"),
+        } => id,
+        other => panic!("expected UnsupportedCapability with applied_id, got {other:?}"),
     };
     let started = client
         .get_run(&started_run_id)
         .expect("caller can inspect started run returned in applied_id");
     assert_eq!(started.run_id, started_run_id);
-    assert_eq!(started.schedule_revision, None);
-
-    // Caller confirms the run already started instead of retrying unconditionally.
-    let after_inspection = client.list_schedules().expect("list after inspection");
-    assert_eq!(after_inspection[0].prompt, "v2");
-    assert_eq!(after_inspection[0].run_count, Some(1));
-    assert_eq!(
-        after_inspection[0].last_run_id.as_deref(),
-        Some(started_run_id.as_str())
-    );
-
-    // Separate unconditional manual run-now on a fresh schedule stays backward compatible.
-    let fresh = client
-        .save_schedule_checked(&sample_schedule("sched_uncond", "uncond", false), None)
-        .expect("unconditional save on fresh schedule");
-    assert_eq!(fresh.revision, None);
-    let run = client
-        .run_schedule_now("sched_uncond", None)
-        .expect("unconditional run-now on fresh schedule");
-    assert_eq!(run.revision, None);
-    assert_eq!(run.run_count, Some(1));
 }
 
 #[test]
