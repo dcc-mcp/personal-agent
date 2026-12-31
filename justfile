@@ -17,3 +17,4 @@ check:
     vx cargo test -p personal-agent-core --no-default-features --features service --locked
     vx cargo test -p personal-agent-core --no-default-features --features http-adapter --locked
     vx cargo test --workspace --all-features --locked
+    vx cargo run --manifest-path examples/clean_consumer/Cargo.toml --locked

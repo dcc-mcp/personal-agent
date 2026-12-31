@@ -33,26 +33,43 @@ jobs:
         run: python3 scripts/check_sdk_candidate.py --tag "${GITHUB_REF_NAME}"
 
       - name: Stage immutable source tarball and checksums
-        run: python3 scripts/stage_sdk_candidate.py --tag "${GITHUB_REF_NAME}" --output dist
+        id: stage
+        run: |
+          set -euo pipefail
+          python3 scripts/stage_sdk_candidate.py --tag "${GITHUB_REF_NAME}" --output dist
+          shopt -s nullglob
+          archives=(dist/personal-agent-core-*.tar.gz)
+          if [ "${#archives[@]}" -ne 1 ]; then
+            echo "Expected exactly 1 staged archive, found ${#archives[@]}." >&2
+            exit 1
+          fi
+          echo "archive=${archives[0]}" >> "$GITHUB_OUTPUT"
 
-      - name: Verify clean consumer against staged artifact
-        run: python3 scripts/verify_clean_consumer.py --artifact dist/personal-agent-core-*.tar.gz --checksums dist/SHA256SUMS.txt
+      - name: Verify clean consumer against exact staged archive
+        env:
+          ARCHIVE_PATH: ${{ steps.stage.outputs.archive }}
+        run: python3 scripts/verify_clean_consumer.py --artifact "${ARCHIVE_PATH}" --checksums dist/SHA256SUMS.txt
 
-      - name: Attach staged artifact to the candidate release
+      - name: Attach staged artifact to the candidate draft release
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
+          ARCHIVE_PATH: ${{ steps.stage.outputs.archive }}
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+-candidate\.[0-9]+$'; then
+            echo "Refusing to upload non-candidate tag '$tag'." >&2
+            exit 1
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" != "true" ]; then
               echo "Release $tag is already published. Refusing to replace its assets." >&2
               exit 1
             fi
-            gh release upload "$tag" dist/personal-agent-core-*.tar.gz dist/SHA256SUMS.txt --clobber
+            gh release upload "$tag" "${ARCHIVE_PATH}" dist/SHA256SUMS.txt --clobber
           else
             gh release create "$tag" --draft --title "Candidate SDK $tag" \
               --notes "Unpublished candidate source artifact for packaging validation only. Not a production release and not live CueMesh 0.19.0 acceptance." \
-              dist/personal-agent-core-*.tar.gz dist/SHA256SUMS.txt
+              "${ARCHIVE_PATH}" dist/SHA256SUMS.txt
           fi

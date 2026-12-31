@@ -36,7 +36,11 @@ FIXED_FILES = [
 def tracked_source_files() -> list[str]:
     out = subprocess.check_output(["git", "ls-files"], text=True)
     files = sorted(line for line in out.splitlines() if line)
-    return [f for f in files if f.startswith("crates/personal-agent-core/")] + FIXED_FILES
+    return [
+        f
+        for f in files
+        if f.startswith(("crates/personal-agent-core/", "examples/clean_consumer/"))
+    ] + FIXED_FILES
 
 
 def main() -> int:

@@ -96,9 +96,14 @@ def main() -> int:
     if not archive.is_file():
         raise SystemExit(f"missing artifact: {archive}")
     lines = Path(args.checksums).read_text(encoding="utf-8").splitlines()
-    expected = next((line.split()[0] for line in lines if line.strip().endswith(archive.name)), None)
-    if not expected:
-        raise SystemExit(f"no checksum entry for {archive.name}")
+    matches = []
+    for line in lines:
+        parts = line.split(maxsplit=1)
+        if len(parts) == 2 and parts[1].strip().lstrip("*") == archive.name:
+            matches.append(parts[0])
+    if len(matches) != 1:
+        raise SystemExit(f"expected exactly 1 checksum entry for {archive.name}, found {len(matches)}")
+    expected = matches[0]
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     if digest != expected:
         raise SystemExit(f"checksum mismatch: {digest} != {expected}")
