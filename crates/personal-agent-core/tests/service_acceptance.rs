@@ -189,7 +189,7 @@ fn fixture_trigger(idempotency_key: &str) -> Trigger {
 
 #[test]
 fn goal_to_verified_result_shared_by_two_client_adapters() {
-    assert_eq!(CUEMESH_TARGET_VERSION, "0.18.0");
+    assert_eq!(CUEMESH_TARGET_VERSION, "0.19.0");
     let authority = FixtureAuthority::allowing(&["calendar.read"]);
     let mut service = PersonalAgentService::new(authority);
     let mut cli = CliClientAdapter::new();

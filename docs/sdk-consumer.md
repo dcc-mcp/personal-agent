@@ -1,15 +1,16 @@
 # SDK consumer guide
 
-`personal-agent-core` is a dependency-free Rust library crate. It is a
-**candidate distribution** for SkyDive packaging validation, not a published
-crates.io release or a claim of live CueMesh compatibility.
+`personal-agent-core` is a dependency-free Rust library crate targeting the
+released CueMesh `v0.19.0` authority contract. Crate packaging remains
+unpublished (`publish = false`) until SDK-level acceptance and release gates
+pass.
 
 ## Version compatibility
 
 | SDK version | CueMesh target | Contract status | Live authority acceptance |
 |---|---|---|---|
-| `0.1.0-candidate.1` | `0.18.0` (`CUEMESH_TARGET_VERSION`) | Feature-selective policy, projection, `UpstreamAuthority` service facade, and opt-in loopback HTTP adapter | **Not verified**. Tests use in-process protocol-simulation loopback servers, not an official released CueMesh binary. |
-| Future `0.19.x` | `0.19.0` | Blocked on the released CueMesh 0.19.0 interface, exact live revision/authorization/restart/notification verification, CI and release gates | **Not started**. Do not treat `0.19.0` as supported until the upstream release and live acceptance pass. |
+| Current `main` (`0.1.0`, `publish = false`) | `0.19.0` (`CUEMESH_TARGET_VERSION`) | Feature-selective policy, projection, `UpstreamAuthority` service facade, and opt-in loopback HTTP adapter consuming `v0.19.0` schedule revision, stale-write guard, and notification policy contracts | Upstream CueMesh `v0.19.0` passed real HTTP verification (release commit `a6ddb7aa`, workflow `52960936658`). Repository loopback tests remain in-process protocol simulations; SDK-level live acceptance and release gates remain open before publishing. |
+| Legacy or undeclared servers | `0.18.0` (or undeclared) | Unconditional reads/writes/runs remain available where supported. Conditional `expected_revision` writes perform a read-only preflight first: legacy `0.18.0`, `features.schedule_expected_revision = false`, and undeclared servers with no numeric schedule `revision` evidence (empty list or missing `revision`) fail closed with `ServiceError::UnsupportedCapability` (`applied_id: None`) without sending a `POST`. Undeclared servers whose existing schedule records expose numeric `revision` values pass preflight, send the conditional `POST`, and may return `ServiceError::RevisionConflict` instead of `UnsupportedCapability`. | Not supported for conditional schedule revision or stale-write protection unless runtime capability or numeric `revision` fallback evidence is present. |
 
 No crates.io version of `personal-agent-core` is published yet. The candidate
 source artifact is distributed as a tagged source checkout with a SHA-256
@@ -66,7 +67,7 @@ use personal_agent_core::policy::{Decision, Goal, Trigger, evaluate};
 use personal_agent_core::{CUEMESH_TARGET_VERSION, http_adapter::CueMeshHttpAuthority};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(CUEMESH_TARGET_VERSION, "0.18.0");
+    assert_eq!(CUEMESH_TARGET_VERSION, "0.19.0");
     let goal = Goal {
         id: "goal-daily-brief".into(),
         scope: "calendar.read".into(),

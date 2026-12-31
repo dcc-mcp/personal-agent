@@ -9,7 +9,7 @@ use personal_agent_core::http_adapter::{CueMeshHttpAuthority, HttpAdapterConfig,
 use personal_agent_core::service::ServiceError;
 
 fn main() {
-    assert_eq!(CUEMESH_TARGET_VERSION, "0.18.0");
+    assert_eq!(CUEMESH_TARGET_VERSION, "0.19.0");
     let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
         "http://127.0.0.1:1",
         "clean-consumer-agent",

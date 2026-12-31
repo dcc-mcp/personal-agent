@@ -1,7 +1,14 @@
-//! Opt-in synchronous HTTP/1.1 authority adapter for CueMesh `v0.18.0`.
+//! Opt-in synchronous HTTP/1.1 authority adapter for CueMesh `v0.19.0`.
 //!
-//! Targets the isolated loopback personal/user-task endpoints defined by
-//! `docs/personal-service-contract.md` in CueMesh `v0.18.0`.
+//! Targets the isolated loopback personal/user-task and conditional schedule
+//! revision endpoints defined by CueMesh `v0.19.0`. Legacy `v0.18.0`,
+//! authorities reporting `features.schedule_expected_revision = false`, and
+//! undeclared authorities without numeric schedule `revision` records fail
+//! closed with `ServiceError::UnsupportedCapability` before any conditional
+//! schedule `POST`. Undeclared authorities whose existing schedule records
+//! expose numeric `revision` values pass preflight and may return
+//! `ServiceError::RevisionConflict`. Unconditional writes and runs remain
+//! permitted.
 //!
 //! This adapter never mints task/receipt identities, never stores credentials
 //! beyond the caller-supplied bearer token, and rejects non-loopback URLs.
@@ -271,7 +278,7 @@ struct LocalHint {
 }
 
 /// Synchronous HTTP adapter implementing [`UpstreamAuthority`] against a
-/// loopback CueMesh `v0.18.0` server.
+/// loopback CueMesh `v0.19.0` server.
 #[derive(Clone)]
 pub struct CueMeshHttpAuthority {
     endpoint: LoopbackEndpoint,
@@ -495,7 +502,7 @@ impl CueMeshHttpAuthority {
                 }
 
                 let data = item.get("data");
-                // In CueMesh v0.18.0, top-level `id` identifies the event itself;
+                // In CueMesh v0.18.0+, top-level `id` identifies the event itself;
                 // run/task identity and lifecycle status live inside `data`.
                 let Some(task_id) = data
                     .and_then(|d| d.get_str("run_id").or_else(|| d.get_str("task_id")))
@@ -994,7 +1001,7 @@ impl CueMeshHttpAuthority {
 
     /// Delegate a child run under `parent_run_id` via
     /// `POST /api/v1/sessions/{session_id}/subagents/assign` using the
-    /// CueMesh `v0.18.0` `AssignSubagentInput` contract.
+    /// CueMesh `v0.18.0+` `AssignSubagentInput` contract.
     pub fn assign_subagent(
         &self,
         req: &SubagentAssignRequest,
