@@ -1,4 +1,5 @@
 /target/
+/examples/clean_consumer/target/
 __pycache__/
 *.pyc
 
