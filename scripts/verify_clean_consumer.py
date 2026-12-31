@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -124,6 +125,10 @@ def main() -> int:
                 encoding="utf-8",
             )
             (consumer / "src/main.rs").write_text(MAIN_RS, encoding="utf-8")
+            toolchain = Path(tmp) / root / "rust-toolchain.toml"
+            if not toolchain.is_file():
+                raise SystemExit(f"missing pinned rust-toolchain.toml in staged archive: {toolchain}")
+            shutil.copyfile(toolchain, consumer / "rust-toolchain.toml")
             subprocess.check_call(["cargo", "run", "--offline"], cwd=consumer)
             print(f"clean consumer verified for {version}")
     return 0

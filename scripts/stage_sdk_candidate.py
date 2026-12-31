@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import io
 import re
@@ -54,7 +55,11 @@ def main() -> int:
     root = archive_name.removesuffix(".tar.gz")
 
     files = sorted(set(tracked_source_files()))
-    with tarfile.open(archive, "w:gz") as tar:
+    with (
+        archive.open("wb") as raw,
+        gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as tar,
+    ):
         for rel in files:
             path = Path(rel)
             if not path.is_file():

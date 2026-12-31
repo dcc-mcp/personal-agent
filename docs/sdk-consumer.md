@@ -30,13 +30,24 @@ and permission authority remain exclusively in CueMesh.
 
 ## Install from a candidate source artifact
 
-Download the candidate source tarball and `SHA256SUMS.txt` from the release
-assets, verify the digest, then depend on the unpacked path from a clean Rust
-workspace:
+Candidate releases stay in **draft** status while unpublished. Authorized
+consumers with repository access can download the tarball and `SHA256SUMS.txt`
+without publishing the release:
 
 ```sh
-sha256sum -c SHA256SUMS.txt
-tar -xzf personal-agent-core-0.1.0-candidate.1.tar.gz
+gh release download v0.1.0-candidate.1 \
+  --repo dcc-mcp/personal-agent \
+  --pattern "personal-agent-core-*.tar.gz" \
+  --pattern "SHA256SUMS.txt"
+```
+
+External consumers without repository write access should request those two
+files from a maintainer through an authorized channel rather than publishing the
+draft early. Verify the digest before extracting, then depend on the unpacked
+path from a clean Rust workspace:
+
+```sh
+sha256sum -c SHA256SUMS.txt && tar -xzf personal-agent-core-0.1.0-candidate.1.tar.gz
 ```
 
 ```toml

@@ -46,6 +46,10 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           if gh release view "$tag" >/dev/null 2>&1; then
+            if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" != "true" ]; then
+              echo "Release $tag is already published. Refusing to replace its assets." >&2
+              exit 1
+            fi
             gh release upload "$tag" dist/personal-agent-core-*.tar.gz dist/SHA256SUMS.txt --clobber
           else
             gh release create "$tag" --draft --title "Candidate SDK $tag" \

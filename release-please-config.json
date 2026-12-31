@@ -6,7 +6,7 @@
       "component": "personal-agent",
       "extra-files": [
         {"type": "toml", "path": "Cargo.toml", "jsonpath": "$.workspace.package.version"},
-        {"type": "toml", "path": "Cargo.lock", "jsonpath": "$.package[?(@.name == 'personal-agent-core')].version"}
+        {"type": "toml", "path": "Cargo.lock", "jsonpath": "$.package[?(@.name.value == 'personal-agent-core')].version"}
       ]
     }
   }
