@@ -1,9 +1,14 @@
 //! Opt-in synchronous HTTP/1.1 authority adapter for CueMesh `v0.19.0`.
 //!
 //! Targets the isolated loopback personal/user-task and conditional schedule
-//! revision endpoints defined by CueMesh `v0.19.0`. Legacy `v0.18.0` or
-//! authorities without declared schedule-revision support fail closed with
-//! `ServiceError::UnsupportedCapability` before any conditional `POST`.
+//! revision endpoints defined by CueMesh `v0.19.0`. Legacy `v0.18.0`,
+//! authorities reporting `features.schedule_expected_revision = false`, and
+//! undeclared authorities without numeric schedule `revision` records fail
+//! closed with `ServiceError::UnsupportedCapability` before any conditional
+//! schedule `POST`. Undeclared authorities whose existing schedule records
+//! expose numeric `revision` values pass preflight and may return
+//! `ServiceError::RevisionConflict`. Unconditional writes and runs remain
+//! permitted.
 //!
 //! This adapter never mints task/receipt identities, never stores credentials
 //! beyond the caller-supplied bearer token, and rejects non-loopback URLs.

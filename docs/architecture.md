@@ -13,8 +13,13 @@ memory, and permission authority.
 - CueMesh 0.19.0 is the released target for the integration adapter and is the
   sole scheduler, executor, event stream, durable store, memory and permission
   authority. Use its published interface and upstream-issued identities.
-  Legacy CueMesh 0.18.0 or undeclared authorities fail closed with
+  Legacy CueMesh 0.18.0, authorities reporting
+  `features.schedule_expected_revision = false`, and undeclared authorities
+  without numeric schedule `revision` records fail closed with
   `ServiceError::UnsupportedCapability` before any conditional schedule `POST`.
+  Undeclared authorities whose existing schedule records expose numeric
+  `revision` values (for all records when creating a new ID, or for the target
+  schedule) pass preflight and may return `ServiceError::RevisionConflict`.
 - Independent client surfaces consume shared references and projections.
   Displayed state must not manufacture execution, permissions or receipts.
 - Future service admission must authenticate and scope the caller, use
@@ -30,7 +35,7 @@ memory, and permission authority.
 | policy | Quiet-by-default product decision and scoped trigger evaluation |
 | projection | Upstream identity references and surface projection views |
 | service | Thin service facade over `UpstreamAuthority` plus two disposable client adapters (`cli`, `panel`) |
-| http-adapter | Opt-in synchronous HTTP/1.1 loopback adapter implementing `UpstreamAuthority` against CueMesh `v0.19.0` personal, schedule-revision (`expected_revision`), notification, user-task, discovery (`agents`/`runtimes`/`bots`), subagent (`assign`/`children`/`cancel`), and memory update endpoints (zero extra dependencies; fails closed with `UnsupportedCapability` on legacy `v0.18.0` before `POST`) |
+| http-adapter | Opt-in synchronous HTTP/1.1 loopback adapter implementing `UpstreamAuthority` against CueMesh `v0.19.0` personal, schedule-revision (`expected_revision`), notification, user-task, discovery (`agents`/`runtimes`/`bots`), subagent (`assign`/`children`/`cancel`), and memory update endpoints (zero extra dependencies; fails closed with `UnsupportedCapability` before conditional schedule `POST` on legacy `v0.18.0` or authorities lacking capability/numeric-revision evidence; unconditional writes and runs remain allowed) |
 
 No default feature can launch a live task, contact an account, configure a
 model, or enable permissions. When the opt-in `http-adapter` feature is

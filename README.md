@@ -13,9 +13,12 @@ The HTTP contract target is released CueMesh **0.19.0**
 `52960936658`). Upstream CueMesh `v0.19.0` passed real HTTP verification across
 two independent clients, pause-to-stale automatic schedule rejection, historical
 receipt vs. current notification freshness, runtime identity distinction, and
-invalid identity rejection. Legacy CueMesh `0.18.0` and servers that do not
-declare schedule-revision support fail closed with
-`ServiceError::UnsupportedCapability` before any conditional `POST`.
+invalid identity rejection. Legacy CueMesh `0.18.0`, authorities reporting
+`features.schedule_expected_revision = false`, and undeclared servers without
+numeric schedule `revision` evidence fail closed with
+`ServiceError::UnsupportedCapability` before any conditional schedule `POST`
+(undeclared servers whose existing schedule records expose numeric `revision`
+values pass preflight and may return `ServiceError::RevisionConflict`).
 
 ## What is implemented
 
@@ -29,7 +32,10 @@ declare schedule-revision support fail closed with
   - `http-adapter`: opt-in synchronous HTTP/1.1 adapter restricted to loopback
     CueMesh `v0.19.0` personal, schedule-revision, notification, user-task,
     discovery, subagent, and memory endpoints with fail-closed capability
-    negotiation (legacy `0.18.0` returns `UnsupportedCapability` before `POST`).
+    negotiation before conditional schedule `POST` (legacy `0.18.0`, explicit
+    `false`, or undeclared servers without numeric `revision` evidence return
+    `UnsupportedCapability`; numeric `revision` records allow the conditional
+    request, which may return `RevisionConflict`).
 - Deterministic CI on Ubuntu and Windows plus local `vx just check` covering
   each feature combination and the full workspace.
 - Versioned source distribution (`0.1.0-candidate.1`) with SHA-256 provenance
