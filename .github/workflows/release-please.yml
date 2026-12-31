@@ -9,7 +9,10 @@ permissions: {}
 
 jobs:
   version:
-    if: github.ref == 'refs/heads/main'
+    # Default-closed readiness gate: no version PR or baseline tag is created
+    # until maintainers explicitly set repository variable
+    # PERSONAL_AGENT_RELEASE_READY=true after upstream release & live acceptance.
+    if: github.ref == 'refs/heads/main' && vars.PERSONAL_AGENT_RELEASE_READY == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     concurrency:
@@ -22,6 +25,9 @@ jobs:
     steps:
       - name: Complete merged version PRs without publishing a release
         env:
+          # Fall back to GITHUB_TOKEN when no PAT is configured; pushes/tags
+          # created with GITHUB_TOKEN cannot trigger downstream workflows, and
+          # the personal-agent-v* tag namespace never matches v*-candidate.*.
           GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN || github.token }}
         run: |
           set -euo pipefail
@@ -34,7 +40,17 @@ jobs:
             sha="$(echo "$pr" | jq -r '.mergeCommit.oid')"
             [ -n "$sha" ] && [ "$sha" != "null" ] || continue
             version="$(gh api "repos/${GITHUB_REPOSITORY}/contents/.release-please-manifest.json?ref=${sha}" --jq '.content | @base64d | fromjson | .["."]')"
+            if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "Invalid manifest version '$version' for PR #${number}." >&2
+              exit 1
+            fi
             tag="personal-agent-v${version}"
+            case "$tag" in
+              v*-candidate.*)
+                echo "Refusing to create candidate-namespace tag '$tag' from release-please." >&2
+                exit 1
+                ;;
+            esac
             if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
               gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
                 -f ref="refs/tags/${tag}" \

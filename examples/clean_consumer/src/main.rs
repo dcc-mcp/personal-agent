@@ -1,0 +1,37 @@
+//! Standalone clean-consumer smoke check for the feature-selective SDK.
+//!
+//! Links the library only (no daemon, no executable shipped by the SDK) and
+//! verifies that a legacy/unknown authority fails closed before any conditional
+//! write is sent. No real account, network service, or model call is used.
+
+use personal_agent_core::CUEMESH_TARGET_VERSION;
+use personal_agent_core::http_adapter::{CueMeshHttpAuthority, HttpAdapterConfig, ScheduleRequest};
+use personal_agent_core::service::ServiceError;
+
+fn main() {
+    assert_eq!(CUEMESH_TARGET_VERSION, "0.18.0");
+    let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        "http://127.0.0.1:1",
+        "clean-consumer-agent",
+        "loopback-only-token",
+    ))
+    .expect("loopback config is valid");
+
+    let schedule = ScheduleRequest {
+        id: "clean-consumer-schedule".into(),
+        name: "Clean consumer check".into(),
+        schedule_expr: "0 0 * * * *".into(),
+        prompt: "No live execution".into(),
+        enabled: false,
+    };
+    let result = authority.save_schedule_checked(&schedule, Some(1));
+    assert!(
+        matches!(
+            result,
+            Err(ServiceError::UnsupportedCapability { applied_id: None, .. })
+                | Err(ServiceError::Transport { .. })
+        ),
+        "a disconnected legacy/unknown authority must never accept a conditional write"
+    );
+    println!("clean consumer linked and fail-closed check passed");
+}

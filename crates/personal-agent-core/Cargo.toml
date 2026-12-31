@@ -5,8 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Candidate personal assistant policy and projection contracts"
+description = "Feature-selective personal assistant policy, projection, and CueMesh authority contracts"
 publish = false
+keywords = ["personal-agent", "cuemesh", "sdk"]
+categories = ["api-bindings"]
 
 [features]
 default = []
@@ -14,3 +16,9 @@ policy = []
 projection = []
 service = ["policy", "projection"]
 http-adapter = ["service"]
+
+[package.metadata.personal_agent_sdk]
+status = "candidate"
+upstream_verified_version = "0.18.0"
+target_upstream_version = "0.19.0"
+target_upstream_verified = false

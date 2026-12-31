@@ -1,0 +1,10 @@
+[package]
+name = "personal-agent-clean-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+personal-agent-core = { path = "../../crates/personal-agent-core", default-features = false, features = ["http-adapter"] }
