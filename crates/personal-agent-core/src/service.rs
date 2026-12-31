@@ -15,13 +15,38 @@ use crate::projection::{TaskPhase, UpstreamReferences};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ServiceError {
     EmptyField(&'static str),
-    Unauthorized { reason: String },
-    PermissionDenied { scope: String, reason: String },
-    Conflict { reason: String },
-    TaskNotFound { task_id: String },
-    SessionNotFound { session_id: String },
-    InvalidTransition { from: TaskPhase, to: TaskPhase },
-    Transport { reason: String },
+    Unauthorized {
+        reason: String,
+    },
+    PermissionDenied {
+        scope: String,
+        reason: String,
+    },
+    Conflict {
+        reason: String,
+    },
+    RevisionConflict {
+        expected: u64,
+        current: u64,
+        reason: String,
+    },
+    UnsupportedCapability {
+        capability: &'static str,
+        reason: String,
+    },
+    TaskNotFound {
+        task_id: String,
+    },
+    SessionNotFound {
+        session_id: String,
+    },
+    InvalidTransition {
+        from: TaskPhase,
+        to: TaskPhase,
+    },
+    Transport {
+        reason: String,
+    },
 }
 
 impl fmt::Display for ServiceError {
@@ -33,6 +58,17 @@ impl fmt::Display for ServiceError {
                 write!(f, "permission denied for scope `{scope}`: {reason}")
             }
             Self::Conflict { reason } => write!(f, "conflict: {reason}"),
+            Self::RevisionConflict {
+                expected,
+                current,
+                reason,
+            } => write!(
+                f,
+                "revision conflict (expected {expected}, current {current}): {reason}"
+            ),
+            Self::UnsupportedCapability { capability, reason } => {
+                write!(f, "unsupported capability `{capability}`: {reason}")
+            }
             Self::TaskNotFound { task_id } => write!(f, "task `{task_id}` not found"),
             Self::SessionNotFound { session_id } => write!(f, "session `{session_id}` not found"),
             Self::InvalidTransition { from, to } => {

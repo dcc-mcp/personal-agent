@@ -75,6 +75,7 @@ pub struct RunReceipt {
     pub user_task_id: Option<String>,
     pub session_id: Option<String>,
     pub status: Option<String>,
+    pub schedule_revision: Option<u64>,
 }
 
 /// Structured control receipt returned inside `steer` responses.
@@ -102,6 +103,30 @@ pub struct ScheduleRequest {
     pub schedule_expr: String,
     pub prompt: String,
     pub enabled: bool,
+}
+
+/// Authoritative schedule record returned by CueMesh schedule endpoints.
+///
+/// `revision` is `None` when an older server omits the field; callers must
+/// treat missing revisions as unknown rather than fabricating `1`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduleRecord {
+    pub id: String,
+    pub name: String,
+    pub schedule_expr: String,
+    pub prompt: String,
+    pub enabled: bool,
+    pub revision: Option<u64>,
+    pub last_run_id: Option<String>,
+    pub run_count: Option<u64>,
+}
+
+/// Receipt returned by `POST /api/v1/personal/{agent_id}/schedules/{sched_id}/run`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduleRunReceipt {
+    pub run_id: String,
+    pub revision: Option<u64>,
+    pub run_count: Option<u64>,
 }
 
 /// Summary view of `GET /api/v1/inbox`.
@@ -623,6 +648,151 @@ impl CueMeshHttpAuthority {
             .unwrap_or(schedule.enabled))
     }
 
+    /// List schedules via `GET /api/v1/personal/{agent_id}/schedules`.
+    ///
+    /// Preserves missing `revision` fields as `None` so older servers are
+    /// never misrepresented as supporting conditional schedule revisions.
+    pub fn list_schedules(&self) -> Result<Vec<ScheduleRecord>, ServiceError> {
+        let path = format!(
+            "/api/v1/personal/{}/schedules",
+            encode_path_segment(&self.agent_id)
+        );
+        let value = self.request_json("GET", &path, None, None, None)?;
+        let items = value
+            .get("schedules")
+            .and_then(JsonValue::as_array)
+            .or_else(|| value.as_array())
+            .unwrap_or(&[]);
+        Ok(items.iter().filter_map(parse_schedule_record).collect())
+    }
+
+    /// Persist a schedule with optional optimistic-concurrency revision checking.
+    ///
+    /// Maps HTTP `409` with numeric `revision` to [`ServiceError::RevisionConflict`].
+    /// If `expected_revision` is `Some(_)` and an older server returns HTTP `200`
+    /// without a numeric `revision` for the saved schedule, returns
+    /// [`ServiceError::UnsupportedCapability`] instead of reporting silent success.
+    pub fn save_schedule_checked(
+        &self,
+        schedule: &ScheduleRequest,
+        expected_revision: Option<u64>,
+    ) -> Result<ScheduleRecord, ServiceError> {
+        require_non_empty("schedule.id", &schedule.id)?;
+        require_non_empty("schedule.name", &schedule.name)?;
+        require_non_empty("schedule.schedule_expr", &schedule.schedule_expr)?;
+        require_non_empty("schedule.prompt", &schedule.prompt)?;
+
+        let mut payload = BTreeMap::new();
+        payload.insert("id".into(), JsonValue::String(schedule.id.clone()));
+        payload.insert("name".into(), JsonValue::String(schedule.name.clone()));
+        payload.insert(
+            "schedule_expr".into(),
+            JsonValue::String(schedule.schedule_expr.clone()),
+        );
+        payload.insert("prompt".into(), JsonValue::String(schedule.prompt.clone()));
+        payload.insert("enabled".into(), JsonValue::Bool(schedule.enabled));
+        if let Some(expected) = expected_revision {
+            payload.insert(
+                "expected_revision".into(),
+                JsonValue::Number(expected as f64),
+            );
+        }
+
+        let body = JsonValue::Object(payload).to_json_string();
+        let path = format!(
+            "/api/v1/personal/{}/schedules",
+            encode_path_segment(&self.agent_id)
+        );
+        let value =
+            self.request_schedule_json("POST", &path, Some(&body), None, expected_revision)?;
+        let record = find_schedule_record(&value, &schedule.id).ok_or_else(|| {
+            if expected_revision.is_some() {
+                ServiceError::UnsupportedCapability {
+                    capability: "schedule.expected_revision",
+                    reason: format!(
+                        "schedule save response did not return record `{}` with numeric `revision`",
+                        schedule.id
+                    ),
+                }
+            } else {
+                ServiceError::Transport {
+                    reason: format!(
+                        "schedule save response missing record `{}` in `schedules`",
+                        schedule.id
+                    ),
+                }
+            }
+        })?;
+        if expected_revision.is_some() && record.revision.is_none() {
+            return Err(ServiceError::UnsupportedCapability {
+                capability: "schedule.expected_revision",
+                reason: format!(
+                    "server returned HTTP 200 without numeric `revision` for schedule `{}`",
+                    schedule.id
+                ),
+            });
+        }
+        Ok(record)
+    }
+
+    /// Manually trigger a schedule via
+    /// `POST /api/v1/personal/{agent_id}/schedules/{sched_id}/run`.
+    ///
+    /// Preserves disabled-state manual `run-now` semantics. When
+    /// `expected_revision` is supplied, stale revisions map HTTP `409` to
+    /// [`ServiceError::RevisionConflict`] and missing numeric `revision` on
+    /// HTTP `200` fails closed with [`ServiceError::UnsupportedCapability`].
+    pub fn run_schedule_now(
+        &self,
+        sched_id: &str,
+        expected_revision: Option<u64>,
+    ) -> Result<ScheduleRunReceipt, ServiceError> {
+        require_non_empty("sched_id", sched_id)?;
+        let body = expected_revision.map(|expected| {
+            let mut payload = BTreeMap::new();
+            payload.insert(
+                "expected_revision".into(),
+                JsonValue::Number(expected as f64),
+            );
+            JsonValue::Object(payload).to_json_string()
+        });
+        let path = format!(
+            "/api/v1/personal/{}/schedules/{}/run",
+            encode_path_segment(&self.agent_id),
+            encode_path_segment(sched_id)
+        );
+        let value = self.request_schedule_json(
+            "POST",
+            &path,
+            body.as_deref(),
+            Some(sched_id),
+            expected_revision,
+        )?;
+        let run_id = value
+            .get_str("run_id")
+            .or_else(|| value.get_str("id"))
+            .ok_or_else(|| ServiceError::Transport {
+                reason: "missing `run_id` in schedule run response".into(),
+            })?
+            .to_string();
+        let record = find_schedule_record(&value, sched_id);
+        let revision = record.as_ref().and_then(|r| r.revision);
+        let run_count = record.as_ref().and_then(|r| r.run_count);
+        if expected_revision.is_some() && revision.is_none() {
+            return Err(ServiceError::UnsupportedCapability {
+                capability: "schedule.expected_revision",
+                reason: format!(
+                    "server returned HTTP 200 without numeric `revision` for schedule `{sched_id}`"
+                ),
+            });
+        }
+        Ok(ScheduleRunReceipt {
+            run_id,
+            revision,
+            run_count,
+        })
+    }
+
     /// List registered agents via `GET /api/v1/agents`.
     pub fn list_agents(&self) -> Result<Vec<RegisteredAgent>, ServiceError> {
         let value = self.request_json("GET", "/api/v1/agents", None, None, None)?;
@@ -906,6 +1076,39 @@ impl CueMeshHttpAuthority {
             json_body,
             self.timeout,
         )?;
+        decode_response(resp.status, &resp.body, task_id, None)
+    }
+
+    fn request_schedule_json(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        json_body: Option<&str>,
+        task_id: Option<&str>,
+        expected_revision: Option<u64>,
+    ) -> Result<JsonValue, ServiceError> {
+        let resp = send_request(
+            &self.endpoint,
+            method,
+            path_and_query,
+            &self.bearer_token,
+            None,
+            json_body,
+            self.timeout,
+        )?;
+        if resp.status == 409
+            && let Some(expected) = expected_revision
+            && let Ok(text) = std::str::from_utf8(&resp.body)
+            && let Ok(parsed) = parse_json(text)
+            && let Some(current) = parsed.get("revision").and_then(JsonValue::as_u64)
+        {
+            return Err(ServiceError::RevisionConflict {
+                expected,
+                current,
+                reason: extract_message(&parsed)
+                    .unwrap_or_else(|| "schedule revision mismatch".into()),
+            });
+        }
         decode_response(resp.status, &resp.body, task_id, None)
     }
 
@@ -1228,12 +1431,47 @@ fn parse_run_receipt(value: &JsonValue) -> Result<RunReceipt, ServiceError> {
             reason: "missing `id` or `run_id` in run response".into(),
         })?
         .to_string();
+    let schedule_revision = value
+        .get("context")
+        .and_then(|ctx| ctx.get("attrs"))
+        .and_then(|attrs| attrs.get("schedule_revision"))
+        .and_then(JsonValue::as_u64);
     Ok(RunReceipt {
         run_id,
         user_task_id: value.get_str("user_task_id").map(str::to_string),
         session_id: value.get_str("session_id").map(str::to_string),
         status: value.get_str("status").map(str::to_string),
+        schedule_revision,
     })
+}
+
+fn parse_schedule_record(value: &JsonValue) -> Option<ScheduleRecord> {
+    let id = value.get_str("id")?.to_string();
+    Some(ScheduleRecord {
+        id,
+        name: value.get_str("name").unwrap_or_default().to_string(),
+        schedule_expr: value
+            .get_str("schedule_expr")
+            .or_else(|| value.get_str("cron"))
+            .unwrap_or_default()
+            .to_string(),
+        prompt: value.get_str("prompt").unwrap_or_default().to_string(),
+        enabled: value
+            .get("enabled")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        revision: value.get("revision").and_then(JsonValue::as_u64),
+        last_run_id: value.get_str("last_run_id").map(str::to_string),
+        run_count: value.get("run_count").and_then(JsonValue::as_u64),
+    })
+}
+
+fn find_schedule_record(value: &JsonValue, sched_id: &str) -> Option<ScheduleRecord> {
+    let items = value.get("schedules").and_then(JsonValue::as_array)?;
+    items
+        .iter()
+        .filter_map(parse_schedule_record)
+        .find(|record| record.id == sched_id)
 }
 
 fn status_to_phase(status: &str) -> TaskPhase {
