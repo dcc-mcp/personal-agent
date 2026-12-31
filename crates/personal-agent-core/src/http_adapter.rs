@@ -671,7 +671,10 @@ impl CueMeshHttpAuthority {
     /// Maps HTTP `409` with numeric `revision` to [`ServiceError::RevisionConflict`].
     /// If `expected_revision` is `Some(_)` and an older server returns HTTP `200`
     /// without a numeric `revision` for the saved schedule, returns
-    /// [`ServiceError::UnsupportedCapability`] instead of reporting silent success.
+    /// [`ServiceError::UnsupportedCapability`] with `applied_id: Some(schedule.id)`.
+    /// Because the server returned HTTP `200`, the write **may already have been
+    /// applied**; callers must inspect upstream state via [`Self::list_schedules`]
+    /// rather than blindly retrying without a revision.
     pub fn save_schedule_checked(
         &self,
         schedule: &ScheduleRequest,
@@ -692,10 +695,7 @@ impl CueMeshHttpAuthority {
         payload.insert("prompt".into(), JsonValue::String(schedule.prompt.clone()));
         payload.insert("enabled".into(), JsonValue::Bool(schedule.enabled));
         if let Some(expected) = expected_revision {
-            payload.insert(
-                "expected_revision".into(),
-                JsonValue::Number(expected as f64),
-            );
+            payload.insert("expected_revision".into(), JsonValue::UInt(expected));
         }
 
         let body = JsonValue::Object(payload).to_json_string();
@@ -710,9 +710,10 @@ impl CueMeshHttpAuthority {
                 ServiceError::UnsupportedCapability {
                     capability: "schedule.expected_revision",
                     reason: format!(
-                        "schedule save response did not return record `{}` with numeric `revision`",
+                        "server returned HTTP 200 without record `{}` and numeric `revision`; the write may already have been applied — inspect `list_schedules` before retrying",
                         schedule.id
                     ),
+                    applied_id: Some(schedule.id.clone()),
                 }
             } else {
                 ServiceError::Transport {
@@ -727,9 +728,10 @@ impl CueMeshHttpAuthority {
             return Err(ServiceError::UnsupportedCapability {
                 capability: "schedule.expected_revision",
                 reason: format!(
-                    "server returned HTTP 200 without numeric `revision` for schedule `{}`",
+                    "server returned HTTP 200 without numeric `revision` for schedule `{}`; the write may already have been applied — inspect `list_schedules` before retrying",
                     schedule.id
                 ),
+                applied_id: Some(schedule.id.clone()),
             });
         }
         Ok(record)
@@ -740,8 +742,11 @@ impl CueMeshHttpAuthority {
     ///
     /// Preserves disabled-state manual `run-now` semantics. When
     /// `expected_revision` is supplied, stale revisions map HTTP `409` to
-    /// [`ServiceError::RevisionConflict`] and missing numeric `revision` on
-    /// HTTP `200` fails closed with [`ServiceError::UnsupportedCapability`].
+    /// [`ServiceError::RevisionConflict`]. If an older server returns HTTP `200`
+    /// without a numeric `revision`, returns [`ServiceError::UnsupportedCapability`]
+    /// with `applied_id: Some(run_id)`. Because the server returned HTTP `200`,
+    /// the run **may already have started**; callers must inspect it via
+    /// [`Self::get_run`] rather than retrying blindly.
     pub fn run_schedule_now(
         &self,
         sched_id: &str,
@@ -750,10 +755,7 @@ impl CueMeshHttpAuthority {
         require_non_empty("sched_id", sched_id)?;
         let body = expected_revision.map(|expected| {
             let mut payload = BTreeMap::new();
-            payload.insert(
-                "expected_revision".into(),
-                JsonValue::Number(expected as f64),
-            );
+            payload.insert("expected_revision".into(), JsonValue::UInt(expected));
             JsonValue::Object(payload).to_json_string()
         });
         let path = format!(
@@ -782,8 +784,9 @@ impl CueMeshHttpAuthority {
             return Err(ServiceError::UnsupportedCapability {
                 capability: "schedule.expected_revision",
                 reason: format!(
-                    "server returned HTTP 200 without numeric `revision` for schedule `{sched_id}`"
+                    "server returned HTTP 200 without numeric `revision` for schedule `{sched_id}`; run `{run_id}` may already have started — inspect `get_run` before retrying"
                 ),
+                applied_id: Some(run_id),
             });
         }
         Ok(ScheduleRunReceipt {

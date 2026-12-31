@@ -33,6 +33,11 @@ pub enum ServiceError {
     UnsupportedCapability {
         capability: &'static str,
         reason: String,
+        /// Populated when upstream returned HTTP 2xx before capability
+        /// validation failed, meaning the mutation may already have been
+        /// applied (for example, a started `run_id` or saved `schedule_id`).
+        /// Callers must inspect upstream state rather than blindly retrying.
+        applied_id: Option<String>,
     },
     TaskNotFound {
         task_id: String,
@@ -66,9 +71,17 @@ impl fmt::Display for ServiceError {
                 f,
                 "revision conflict (expected {expected}, current {current}): {reason}"
             ),
-            Self::UnsupportedCapability { capability, reason } => {
-                write!(f, "unsupported capability `{capability}`: {reason}")
-            }
+            Self::UnsupportedCapability {
+                capability,
+                reason,
+                applied_id,
+            } => match applied_id {
+                Some(id) => write!(
+                    f,
+                    "unsupported capability `{capability}` (may have applied `{id}`): {reason}"
+                ),
+                None => write!(f, "unsupported capability `{capability}`: {reason}"),
+            },
             Self::TaskNotFound { task_id } => write!(f, "task `{task_id}` not found"),
             Self::SessionNotFound { session_id } => write!(f, "session `{session_id}` not found"),
             Self::InvalidTransition { from, to } => {

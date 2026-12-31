@@ -14,6 +14,7 @@ use crate::service::ServiceError;
 pub(crate) enum JsonValue {
     Null,
     Bool(bool),
+    UInt(u64),
     Number(f64),
     String(String),
     Array(Vec<JsonValue>),
@@ -37,6 +38,7 @@ impl JsonValue {
 
     pub(crate) fn as_i64(&self) -> Option<i64> {
         match self {
+            Self::UInt(n) => i64::try_from(*n).ok(),
             Self::Number(n)
                 if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 =>
             {
@@ -48,6 +50,7 @@ impl JsonValue {
 
     pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
+            Self::UInt(n) => Some(*n),
             Self::Number(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64 => {
                 Some(*n as u64)
             }
@@ -84,6 +87,7 @@ impl JsonValue {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
+            Self::UInt(n) => out.push_str(&format!("{n}")),
             Self::Number(n) => {
                 if n.is_finite() {
                     if n.fract() == 0.0 && *n >= i64::MIN as f64 && *n <= i64::MAX as f64 {
@@ -381,6 +385,11 @@ impl<'a> JsonParser<'a> {
         }
         let raw = std::str::from_utf8(&self.bytes[start..self.pos])
             .map_err(|_| "invalid number encoding".to_string())?;
+        if !raw.bytes().any(|b| matches!(b, b'-' | b'.' | b'e' | b'E'))
+            && let Ok(unsigned) = raw.parse::<u64>()
+        {
+            return Ok(JsonValue::UInt(unsigned));
+        }
         let number = raw
             .parse::<f64>()
             .map_err(|_| format!("invalid JSON number `{raw}`"))?;

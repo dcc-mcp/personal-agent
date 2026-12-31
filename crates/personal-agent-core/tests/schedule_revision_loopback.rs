@@ -489,38 +489,140 @@ fn legacy_server_without_revision_fails_closed_for_conditional_writes() {
     assert_eq!(listed[0].revision, None);
 
     // Conditional save against legacy server returning HTTP 200 without numeric revision
-    // MUST fail closed as UnsupportedCapability instead of silently reporting success.
+    // returns UnsupportedCapability carrying applied_id so callers know the write may
+    // already have been persisted and must inspect state rather than retrying blindly.
     let err = client
         .save_schedule_checked(&sample_schedule("sched_legacy", "v2", false), Some(1))
         .expect_err("conditional save must fail closed on legacy server");
-    assert!(matches!(
-        err,
+    match err {
         ServiceError::UnsupportedCapability {
-            capability: "schedule.expected_revision",
+            capability,
+            applied_id,
             ..
+        } => {
+            assert_eq!(capability, "schedule.expected_revision");
+            assert_eq!(applied_id.as_deref(), Some("sched_legacy"));
         }
-    ));
+        other => panic!("expected UnsupportedCapability, got {other:?}"),
+    }
 
-    // Conditional run-now also fails closed on legacy server.
+    // Conditional run-now also returns UnsupportedCapability with the started run_id
+    // in applied_id so callers can inspect the run instead of triggering a duplicate.
     let err = client
         .run_schedule_now("sched_legacy", Some(1))
         .expect_err("conditional run-now must fail closed on legacy server");
+    let started_run_id = match err {
+        ServiceError::UnsupportedCapability {
+            capability,
+            applied_id,
+            ..
+        } => {
+            assert_eq!(capability, "schedule.expected_revision");
+            applied_id.expect("started run_id must be preserved in applied_id")
+        }
+        other => panic!("expected UnsupportedCapability, got {other:?}"),
+    };
+    let started = client
+        .get_run(&started_run_id)
+        .expect("caller can inspect started run returned in applied_id");
+    assert_eq!(started.run_id, started_run_id);
+    assert_eq!(started.schedule_revision, None);
+
+    // Caller confirms the run already started instead of retrying unconditionally.
+    let after_inspection = client.list_schedules().expect("list after inspection");
+    assert_eq!(after_inspection[0].prompt, "v2");
+    assert_eq!(after_inspection[0].run_count, Some(1));
+    assert_eq!(
+        after_inspection[0].last_run_id.as_deref(),
+        Some(started_run_id.as_str())
+    );
+
+    // Separate unconditional manual run-now on a fresh schedule stays backward compatible.
+    let fresh = client
+        .save_schedule_checked(&sample_schedule("sched_uncond", "uncond", false), None)
+        .expect("unconditional save on fresh schedule");
+    assert_eq!(fresh.revision, None);
+    let run = client
+        .run_schedule_now("sched_uncond", None)
+        .expect("unconditional run-now on fresh schedule");
+    assert_eq!(run.revision, None);
+    assert_eq!(run.run_count, Some(1));
+}
+
+#[test]
+fn large_u64_revisions_round_trip_without_f64_precision_loss() {
+    let server = SimServer::start(false);
+    let client = make_client(&server.base_url, VALID_TOKEN);
+
+    let above_f64 = 9_007_199_254_740_993_u64; // 2^53 + 1
+    let above_i64 = 9_223_372_036_854_775_808_u64; // 2^63
+    let max_u64 = u64::MAX; // 18_446_744_073_709_551_615
+
+    server.state.lock().expect("lock").schedules.insert(
+        "sched_big".into(),
+        SimSchedule {
+            id: "sched_big".into(),
+            name: "big-rev".into(),
+            schedule_expr: "0 9 * * *".into(),
+            prompt: "v1".into(),
+            enabled: false,
+            revision: above_i64,
+            last_run_id: None,
+            run_count: 0,
+        },
+    );
+
+    // Conflict preserves both expected (2^53 + 1) and current (2^63) exactly.
+    let err = client
+        .save_schedule_checked(
+            &sample_schedule("sched_big", "stale", false),
+            Some(above_f64),
+        )
+        .expect_err("stale large expected_revision must conflict");
     assert!(matches!(
         err,
-        ServiceError::UnsupportedCapability {
-            capability: "schedule.expected_revision",
+        ServiceError::RevisionConflict {
+            expected,
+            current,
             ..
-        }
+        } if expected == above_f64 && current == above_i64
     ));
 
-    // Unconditional manual run-now remains backward compatible on legacy server.
-    // Note: run_count is 2 because the legacy server ignored expected_revision on
-    // the previous call even though the SDK surfaced UnsupportedCapability.
+    // Exact match on 2^63 succeeds without rounding through f64.
+    let updated = client
+        .save_schedule_checked(&sample_schedule("sched_big", "v2", false), Some(above_i64))
+        .expect("exact 2^63 expected_revision should match");
+    assert_eq!(updated.revision, Some(above_i64 + 1));
+
+    // Check u64::MAX round-trip across run-now, conflict, and run receipt.
+    server
+        .state
+        .lock()
+        .expect("lock")
+        .schedules
+        .get_mut("sched_big")
+        .expect("sched_big")
+        .revision = max_u64;
+
     let run = client
-        .run_schedule_now("sched_legacy", None)
-        .expect("unconditional run-now on legacy server");
-    assert_eq!(run.revision, None);
-    assert_eq!(run.run_count, Some(2));
+        .run_schedule_now("sched_big", Some(max_u64))
+        .expect("u64::MAX expected_revision should match");
+    assert_eq!(run.revision, Some(max_u64));
+
+    let receipt = client.get_run(&run.run_id).expect("read run receipt");
+    assert_eq!(receipt.schedule_revision, Some(max_u64));
+
+    let conflict = client
+        .run_schedule_now("sched_big", Some(max_u64 - 1))
+        .expect_err("u64::MAX - 1 must conflict with u64::MAX");
+    assert!(matches!(
+        conflict,
+        ServiceError::RevisionConflict {
+            expected,
+            current,
+            ..
+        } if expected == max_u64 - 1 && current == max_u64
+    ));
 }
 
 #[test]
