@@ -171,7 +171,7 @@ impl fmt::Display for RecallRejection {
             Self::MissingCurrentTaskRevision => {
                 write!(
                     f,
-                    "current task revision is required for a revision-bound candidate"
+                    "authoritative task revision is required for a task-bound goal"
                 )
             }
             Self::StaleTaskRevision { expected, current } => {
@@ -227,9 +227,11 @@ pub enum RecallDecision {
 /// Evaluate one candidate for user-visible recall in `scope`.
 ///
 /// Recalls only well-formed, active, user-approved or current-goal candidates
-/// from the exact account/project/agent scope whose task revision (when bound)
-/// matches `current_task_revision`. Never promotes observations or private
-/// message evidence, and never recalls raw secret material.
+/// from the exact account/project/agent scope. A task-bound current goal must
+/// carry a `task_revision` matching `current_task_revision`; candidates with a
+/// revision likewise require a matching current revision. Unbound preferences
+/// remain eligible without a task revision. Never promotes observations or
+/// private message evidence, and never recalls raw secret material.
 pub fn evaluate_recall(
     candidate: &MemoryCandidate,
     scope: &MemoryScope,
@@ -261,6 +263,12 @@ pub fn evaluate_recall(
         MemoryClass::ConversationEvidence => {
             return reject(RecallRejection::ConversationEvidenceNotPromoted);
         }
+    }
+    if candidate.class == MemoryClass::CurrentGoal
+        && candidate.task_id.is_some()
+        && candidate.task_revision.is_none()
+    {
+        return reject(RecallRejection::MissingCurrentTaskRevision);
     }
     match (candidate.task_revision, current_task_revision) {
         (Some(_), None) => return reject(RecallRejection::MissingCurrentTaskRevision),
@@ -526,6 +534,21 @@ mod tests {
             evaluate_recall(&task_bound, &scope(), Some(2)),
             RecallDecision::Recall { .. }
         ));
+        // A task-bound goal without its own revision cannot prove it is current.
+        let mut missing_revision = task_bound.clone();
+        missing_revision.task_revision = None;
+        assert_eq!(
+            evaluate_recall(&missing_revision, &scope(), Some(2)),
+            RecallDecision::Reject {
+                reason: RecallRejection::MissingCurrentTaskRevision
+            }
+        );
+        assert_eq!(
+            evaluate_recall(&missing_revision, &scope(), None),
+            RecallDecision::Reject {
+                reason: RecallRejection::MissingCurrentTaskRevision
+            }
+        );
         let mut blank_task = task_bound;
         blank_task.task_id = Some("  ".into());
         assert!(!blank_task.is_well_formed());

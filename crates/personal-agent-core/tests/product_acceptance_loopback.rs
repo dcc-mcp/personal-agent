@@ -1201,6 +1201,20 @@ fn provenance_scoped_recall_correction_and_goal_continuity_across_two_clients() 
             reason: RecallRejection::MissingCurrentTaskRevision
         }
     );
+    let mut task_bound_without_revision = current_with_revision.clone();
+    task_bound_without_revision.task_revision = None;
+    assert_eq!(
+        evaluate_recall(&task_bound_without_revision, &scope_a1, Some(3)),
+        RecallDecision::Reject {
+            reason: RecallRejection::MissingCurrentTaskRevision
+        }
+    );
+    assert_eq!(
+        evaluate_recall(&task_bound_without_revision, &scope_a1, None),
+        RecallDecision::Reject {
+            reason: RecallRejection::MissingCurrentTaskRevision
+        }
+    );
     assert!(matches!(
         evaluate_recall(&current_with_revision, &scope_a1, Some(3)),
         RecallDecision::Recall { .. }

@@ -38,7 +38,9 @@ user-visible `RecallExplanation` carrying the source reference, timestamp,
 sharing policy, and scope; observations and transient conversation evidence are
 never promoted to durable facts, retired or superseded candidates never
 resurface, raw secret strings are rejected, and a task-bound current-goal
-candidate must match the current authoritative task revision.
+candidate must carry a task revision matching the current authoritative task
+revision; revision-less task-bound goals fail closed. Unbound preferences stay
+eligible without a task revision.
 
 `CueMeshHttpAuthority::correct_memory` validates a `CorrectionRequest` and,
 after a read-only runtime preflight requiring
