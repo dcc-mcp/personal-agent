@@ -9,7 +9,7 @@ pass.
 
 | SDK version | CueMesh target | Contract status | Live authority acceptance |
 |---|---|---|---|
-| Current `main` (`0.1.0`, `publish = false`) | `0.19.0` (`CUEMESH_TARGET_VERSION`) | Feature-selective policy, projection, `UpstreamAuthority` service facade, and opt-in loopback HTTP adapter consuming `v0.19.0` schedule revision, stale-write guard, and notification policy contracts | Upstream CueMesh `v0.19.0` passed real HTTP verification (release commit `a6ddb7aa`, workflow `52960936658`). Repository loopback tests remain in-process protocol simulations; SDK-level live acceptance and release gates remain open before publishing. |
+| Current `main` (`0.1.0`, `publish = false`) | `0.19.0` (`CUEMESH_TARGET_VERSION`) | Feature-selective policy, projection, `UpstreamAuthority` service facade, and opt-in loopback HTTP adapter consuming `v0.19.0` schedule revision, stale-write guard, and notification policy contracts | Upstream CueMesh `v0.19.0` passed real HTTP verification (release commit `a6ddb7aa`, workflow `52960936658`). Repository loopback tests remain in-process protocol simulations; SDK-level live acceptance and release gates remain open before publishing. `retire`/`forget` wire compatibility with the released authority is unverified live: the `v0.19.0` memory-update handler accepts only `remember`, `forget`, and `topic` actions and treats `forget` content as a keyword rather than a record ID, so empty-content retirement and record-targeted forget require upstream contract alignment. |
 | Legacy or undeclared servers | `0.18.0` (or undeclared) | Unconditional reads/writes/runs remain available where supported. Conditional `expected_revision` writes perform a read-only preflight first: legacy `0.18.0`, `features.schedule_expected_revision = false`, and undeclared servers with no numeric schedule `revision` evidence (empty list or missing `revision`) fail closed with `ServiceError::UnsupportedCapability` (`applied_id: None`) without sending a `POST`. Undeclared servers whose existing schedule records expose numeric `revision` values pass preflight, send the conditional `POST`, and may return `ServiceError::RevisionConflict` instead of `UnsupportedCapability`. | Not supported for conditional schedule revision or stale-write protection unless runtime capability or numeric `revision` fallback evidence is present. |
 
 No crates.io version of `personal-agent-core` is published yet. The candidate
@@ -41,10 +41,14 @@ resurface, raw secret strings are rejected, and a task-bound current-goal
 candidate must match the current authoritative task revision.
 
 `CueMeshHttpAuthority::correct_memory` validates a `CorrectionRequest` and
-forwards a `correct`, `retire`, or `forget` update to the upstream memory
-endpoint. Sharing is carried verbatim and never widened; retire/forget requests
-cannot carry replacement content. Durable storage, conflict resolution, and
-authorization remain with the upstream authority.
+constructs and forwards a `correct`, `retire`, or `forget` update to the
+upstream memory endpoint. Sharing is carried verbatim and never widened;
+retire/forget requests cannot carry replacement content. Durable storage,
+conflict resolution, and authorization remain with the upstream authority.
+Live compatibility of `retire`/`forget` wire payloads with released CueMesh
+`v0.19.0` is **unverified** (see the version compatibility table); do not rely
+on these actions against a released authority until the upstream memory-update
+contract is aligned and live acceptance evidence exists.
 
 ## Install from a candidate source artifact
 

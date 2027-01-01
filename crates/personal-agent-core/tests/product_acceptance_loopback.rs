@@ -999,6 +999,8 @@ fn provenance_scoped_recall_correction_and_goal_continuity_across_two_clients() 
     assert!(last.contains(r#""account_id":"acct-a""#));
     assert!(last.contains(r#""project_id":"release-watch""#));
     assert!(last.contains(r#""agent_id":"assistant-configured""#));
+    assert!(last.contains(r#""action":"correct""#));
+    assert!(last.contains(r#""content":"Prefer concise numbered bullets""#));
 
     // A late, older event must not overwrite the newer correction or broaden sharing.
     let reqs_before_stale = server.state.lock().unwrap().requests;

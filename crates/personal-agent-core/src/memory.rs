@@ -384,15 +384,32 @@ pub fn build_correction(
 /// as personal memory content. This is a boundary guard, not a secret scanner.
 fn contains_raw_secret(content: &str) -> bool {
     let lowered = content.to_ascii_lowercase();
-    lowered.contains("mat_")
-        || lowered.contains("mul_")
-        || lowered.contains("ghp_")
-        || lowered.contains("sk-")
-        || lowered.contains("bearer ")
-        || lowered.contains("api_key=")
+    let mut after_bearer = false;
+    for token in lowered.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+        if is_credential_token(token) || (after_bearer && is_plausible_secret_body(token)) {
+            return true;
+        }
+        after_bearer = token == "bearer";
+    }
+    lowered.contains("api_key=")
         || lowered.contains("api key:")
         || lowered.contains("password=")
         || lowered.contains("password:")
+}
+
+/// Detect credential-shaped tokens on token boundaries with a plausible body,
+/// so ordinary prose such as "task-specific" or "format_markdown" is allowed.
+fn is_credential_token(token: &str) -> bool {
+    token
+        .strip_prefix("mat_")
+        .or_else(|| token.strip_prefix("mul_"))
+        .or_else(|| token.strip_prefix("ghp_"))
+        .or_else(|| token.strip_prefix("sk-"))
+        .is_some_and(is_plausible_secret_body)
+}
+
+fn is_plausible_secret_body(body: &str) -> bool {
+    body.len() >= 12 && body.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
 #[cfg(test)]
@@ -548,14 +565,40 @@ mod tests {
             }
         );
 
-        let mut secret = candidate();
-        secret.content = "Use token mat_abc123".into();
-        assert_eq!(
-            evaluate_recall(&secret, &scope(), None),
-            RecallDecision::Reject {
-                reason: RecallRejection::RawSecretContent
-            }
-        );
+        for secret_text in [
+            "Use token mat_abc1234567890",
+            "Use token mul_abc1234567890",
+            "Use token ghp_abc1234567890",
+            "Use token sk-abc1234567890",
+            "Authorization: Bearer abc1234567890",
+            "Set api_key=abc1234567890 or password: abc1234567890",
+        ] {
+            let mut secret = candidate();
+            secret.content = secret_text.into();
+            assert_eq!(
+                evaluate_recall(&secret, &scope(), None),
+                RecallDecision::Reject {
+                    reason: RecallRejection::RawSecretContent
+                },
+                "expected secret rejection for {secret_text}"
+            );
+        }
+
+        for ordinary_text in [
+            "Prefer task-specific summaries",
+            "Use format_markdown for summaries",
+            "Keep sk-s short labels for review",
+        ] {
+            let mut ordinary = candidate();
+            ordinary.content = ordinary_text.into();
+            assert!(
+                matches!(
+                    evaluate_recall(&ordinary, &scope(), None),
+                    RecallDecision::Recall { .. }
+                ),
+                "expected ordinary text to be recallable: {ordinary_text}"
+            );
+        }
     }
 
     fn correction(action: CorrectionAction, content: &str) -> CorrectionRequest {
@@ -613,11 +656,14 @@ mod tests {
         req.scope = MemoryScope::new("", "project-a", "agent-a");
         assert_eq!(build_correction(&req), Err(CorrectionError::InvalidScope));
 
-        let req = correction(CorrectionAction::Correct, "Use ghp_secretvalue");
+        let req = correction(CorrectionAction::Correct, "Use ghp_secretvalue123456");
         assert_eq!(
             build_correction(&req),
             Err(CorrectionError::RawSecretContent)
         );
+
+        let req = correction(CorrectionAction::Correct, "Prefer task-specific summaries");
+        assert!(build_correction(&req).is_ok());
 
         let req = correction(CorrectionAction::Correct, "   ");
         assert_eq!(
