@@ -21,6 +21,7 @@ use crate::http_wire::{
     JsonValue, LoopbackEndpoint, encode_path_segment, parse_json, send_request,
     validate_header_value,
 };
+use crate::memory::{CorrectionRequest, MemoryUpdatePayload, build_correction};
 use crate::projection::{TaskPhase, UpstreamReferences};
 use crate::service::{
     DelegationRecord, DelegationRequest, ServiceError, SessionSnapshot, TaskIntent, TaskIntentHint,
@@ -1131,11 +1132,32 @@ impl CueMeshHttpAuthority {
             payload.insert("supersedes".into(), JsonValue::String(supersedes.clone()));
         }
         let body = JsonValue::Object(payload).to_json_string();
+        self.post_memory_update(&body)
+    }
+
+    /// Validate and forward an explicit user correction, retirement, or forget
+    /// request to `POST /api/v1/personal/{agent_id}/memory/update`.
+    ///
+    /// Boundary validation rejects malformed scope, empty content on a
+    /// correction, new content on retire/forget, and raw secret material before
+    /// any HTTP request is sent. Sharing is carried verbatim and never widened.
+    pub fn correct_memory(
+        &self,
+        request: &CorrectionRequest,
+    ) -> Result<MemoryUpdateReceipt, ServiceError> {
+        let payload = build_correction(request).map_err(|err| ServiceError::Conflict {
+            reason: err.to_string(),
+        })?;
+        let body = memory_payload_to_json(&payload);
+        self.post_memory_update(&body)
+    }
+
+    fn post_memory_update(&self, body: &str) -> Result<MemoryUpdateReceipt, ServiceError> {
         let path = format!(
             "/api/v1/personal/{}/memory/update",
             encode_path_segment(&self.agent_id)
         );
-        let value = self.request_json("POST", &path, None, Some(&body), None)?;
+        let value = self.request_json("POST", &path, None, Some(body), None)?;
         Ok(MemoryUpdateReceipt {
             invalidated: value
                 .get("invalidated")
@@ -1588,6 +1610,46 @@ fn task_intent_hint_to_wire(hint: &TaskIntentHint) -> UserTaskHint {
         target_id: hint.target_id.clone(),
         summary: hint.summary.clone(),
     }
+}
+
+fn memory_payload_to_json(payload: &MemoryUpdatePayload) -> String {
+    let mut map = BTreeMap::new();
+    map.insert("action".into(), JsonValue::String(payload.action.clone()));
+    map.insert("content".into(), JsonValue::String(payload.content.clone()));
+    map.insert(
+        "source_event_id".into(),
+        JsonValue::String(payload.source_event_id.clone()),
+    );
+    map.insert(
+        "captured_at".into(),
+        JsonValue::String(payload.captured_at.clone()),
+    );
+    map.insert(
+        "supersedes".into(),
+        JsonValue::String(payload.supersedes.clone()),
+    );
+    map.insert(
+        "memory_class".into(),
+        JsonValue::String(payload.memory_class.clone()),
+    );
+    map.insert("sharing".into(), JsonValue::String(payload.sharing.clone()));
+    map.insert(
+        "account_id".into(),
+        JsonValue::String(payload.account_id.clone()),
+    );
+    map.insert(
+        "project_id".into(),
+        JsonValue::String(payload.project_id.clone()),
+    );
+    map.insert(
+        "agent_id".into(),
+        JsonValue::String(payload.agent_id.clone()),
+    );
+    map.insert(
+        "source_ref".into(),
+        JsonValue::String(payload.source_ref.clone()),
+    );
+    JsonValue::Object(map).to_json_string()
 }
 
 fn extract_string_list(value: Option<&JsonValue>) -> Vec<String> {

@@ -15,8 +15,9 @@ default = []
 policy = []
 projection = []
 voice = []
+memory = []
 service = ["policy", "projection"]
-http-adapter = ["service"]
+http-adapter = ["service", "memory"]
 
 [package.metadata.personal_agent_sdk]
 status = "candidate"

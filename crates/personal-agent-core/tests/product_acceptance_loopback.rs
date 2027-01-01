@@ -7,7 +7,7 @@
 //! an official `cuemesh-v0.18.0` binary or Desktop native host consumer.
 #![cfg(feature = "http-adapter")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +18,10 @@ use personal_agent_core::adapters::{CliClientAdapter, PanelClientAdapter, Surfac
 use personal_agent_core::http_adapter::{
     CueMeshHttpAuthority, HttpAdapterConfig, MemoryUpdateRequest, NotificationMode,
     ScheduleRequest, SubagentAssignRequest,
+};
+use personal_agent_core::memory::{
+    CorrectionAction, CorrectionRequest, MemoryCandidate, MemoryClass, MemoryProvenance,
+    MemoryScope, MemorySharing, RecallDecision, RecallRejection, evaluate_recall,
 };
 use personal_agent_core::policy::{Decision, Goal, Trigger};
 use personal_agent_core::projection::TaskPhase;
@@ -64,6 +68,9 @@ struct AcceptanceState {
     inbox: Vec<String>,
     schedules: BTreeMap<String, bool>,
     memory_provenance: Vec<String>,
+    memory_updates: Vec<String>,
+    retired_memories: BTreeSet<String>,
+    memory_versions: BTreeMap<String, String>,
     requests: usize,
     dispatch_count: usize,
 }
@@ -488,15 +495,43 @@ fn route(
     }
 
     if method == "POST" && path == format!("/api/v1/personal/{ASSISTANT_ID}/memory/update") {
-        if let Some(evt) = json_str(body, "source_event_id") {
-            guard.memory_provenance.push(evt.to_string());
+        let evt = json_str(body, "source_event_id").unwrap_or("").to_string();
+        let action = json_str(body, "action").unwrap_or("").to_string();
+        let captured_at = json_str(body, "captured_at").unwrap_or("").to_string();
+        let target = json_str(body, "supersedes").unwrap_or("").to_string();
+        let scope_key = format!(
+            "{}|{}|{}",
+            json_str(body, "account_id").unwrap_or(""),
+            json_str(body, "project_id").unwrap_or(""),
+            json_str(body, "agent_id").unwrap_or("")
+        );
+        let scoped_write = scope_key.contains(|c: char| c != '|');
+        if !evt.is_empty() {
+            guard.memory_provenance.push(evt.clone());
+        }
+        // Authority-side guards for provenance-scoped updates: reject stale
+        // events, resurrecting retired memories, and cross-scope writes.
+        let rejected = (scoped_write && guard.retired_memories.contains(&target))
+            || guard.memory_versions.get(&target).is_some_and(|latest| {
+                !captured_at.is_empty() && captured_at.as_str() < latest.as_str()
+            })
+            || (scoped_write && !scope_key.starts_with("acct-a|release-watch|"));
+        if rejected {
+            return (
+                409,
+                r#"{"error":"stale or out-of-scope memory update"}"#.into(),
+            );
+        }
+        guard.memory_updates.push(body.to_string());
+        guard
+            .memory_versions
+            .insert(target.clone(), captured_at.clone());
+        if matches!(action.as_str(), "retire" | "forget") {
+            guard.retired_memories.insert(target);
         }
         return (
             200,
-            format!(
-                r#"{{"invalidated":0,"removed":0,"source_event_id":"{}"}}"#,
-                json_str(body, "source_event_id").unwrap_or("")
-            ),
+            format!(r#"{{"invalidated":0,"removed":0,"source_event_id":"{evt}"}}"#),
         );
     }
 
@@ -804,5 +839,317 @@ fn full_product_flow_discovery_lineage_single_child_cancel_and_quiet_followup() 
         .find(|c| c.child_id == child_one.child_id)
         .expect("cancelled child present");
     assert_eq!(c1_after.status.as_deref(), Some("cancelled"));
+    assert_eq!(server.state.lock().unwrap().dispatch_count, 1);
+}
+
+fn scoped_candidate(
+    id: &str,
+    content: &str,
+    class: MemoryClass,
+    sharing: MemorySharing,
+    scope: &MemoryScope,
+    source_ref: &str,
+    retired: bool,
+) -> MemoryCandidate {
+    MemoryCandidate {
+        id: id.into(),
+        content: content.into(),
+        class,
+        provenance: MemoryProvenance {
+            source_ref: source_ref.into(),
+            captured_at: "2027-01-01T00:00:00Z".into(),
+            scope: scope.clone(),
+            sharing,
+        },
+        task_id: None,
+        task_revision: None,
+        superseded_by: None,
+        retired,
+    }
+}
+
+#[test]
+fn provenance_scoped_recall_correction_and_goal_continuity_across_two_clients() {
+    let server = AcceptanceServer::start();
+    let client_a = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &server.base_url,
+        ASSISTANT_ID,
+        VALID_TOKEN,
+    ))
+    .expect("client A authority");
+    let client_b = client_a.clone();
+    let mut service_a = PersonalAgentService::new(client_a.clone());
+
+    let scope_a1 = MemoryScope::new("acct-a", "release-watch", "assistant-configured");
+    let scope_a2 = MemoryScope::new("acct-a", "release-watch", "assistant-other");
+    let scope_b1 = MemoryScope::new("acct-b", "release-watch", "assistant-configured");
+
+    let approved = scoped_candidate(
+        "mem-a1",
+        "Prefer concise bullet summaries",
+        MemoryClass::UserApproved,
+        MemorySharing::PersonalCloud,
+        &scope_a1,
+        "evt-approval-1",
+        false,
+    );
+    let observation = scoped_candidate(
+        "mem-obs",
+        "Observed preference: prefer verbose prose",
+        MemoryClass::Observation,
+        MemorySharing::PersonalCloud,
+        &scope_a1,
+        "evt-observation-1",
+        false,
+    );
+    let retired = scoped_candidate(
+        "mem-retired",
+        "Old formatting preference",
+        MemoryClass::UserApproved,
+        MemorySharing::LocalOnly,
+        &scope_a1,
+        "evt-old-1",
+        true,
+    );
+    let same_named_other_project = scoped_candidate(
+        "mem-a2",
+        "Prefer detailed prose",
+        MemoryClass::UserApproved,
+        MemorySharing::LocalOnly,
+        &scope_a2,
+        "evt-approval-2",
+        false,
+    );
+    let other_account = scoped_candidate(
+        "mem-b1",
+        "Prefer paragraph summaries for account B",
+        MemoryClass::UserApproved,
+        MemorySharing::TeamShared,
+        &scope_b1,
+        "evt-approval-b",
+        false,
+    );
+
+    // Client A recalls only its own account/project/agent approved fact with explanation.
+    let recalled = evaluate_recall(&approved, &scope_a1, None);
+    match recalled {
+        RecallDecision::Recall { explanation } => {
+            assert_eq!(explanation.memory_id, "mem-a1");
+            assert_eq!(explanation.source_ref, "evt-approval-1");
+            assert_eq!(explanation.sharing, MemorySharing::PersonalCloud);
+            assert_eq!(explanation.scope, scope_a1);
+        }
+        other => panic!("expected scoped recall, got {other:?}"),
+    }
+    assert_eq!(
+        evaluate_recall(&observation, &scope_a1, None),
+        RecallDecision::Reject {
+            reason: RecallRejection::ObservationNotPromoted
+        }
+    );
+    assert_eq!(
+        evaluate_recall(&retired, &scope_a1, None),
+        RecallDecision::Reject {
+            reason: RecallRejection::Retired
+        }
+    );
+    assert_eq!(
+        evaluate_recall(&same_named_other_project, &scope_a1, None),
+        RecallDecision::Reject {
+            reason: RecallRejection::ScopeMismatch
+        }
+    );
+    assert_eq!(
+        evaluate_recall(&other_account, &scope_a1, None),
+        RecallDecision::Reject {
+            reason: RecallRejection::ScopeMismatch
+        }
+    );
+    assert!(matches!(
+        evaluate_recall(&same_named_other_project, &scope_a2, None),
+        RecallDecision::Recall { .. }
+    ));
+    assert!(matches!(
+        evaluate_recall(&other_account, &scope_b1, None),
+        RecallDecision::Recall { .. }
+    ));
+
+    // Client B delivers an explicit user correction for the same memory identity
+    // without broadening the original sharing policy.
+    let correction = client_b
+        .correct_memory(&CorrectionRequest {
+            action: CorrectionAction::Correct,
+            target_id: "mem-a1".into(),
+            content: "Prefer concise numbered bullets".into(),
+            source_event_id: "evt-correction-1".into(),
+            captured_at: "2027-01-01T00:00:02Z".into(),
+            scope: scope_a1.clone(),
+            sharing: MemorySharing::PersonalCloud,
+            source_ref: "evt-correction-1".into(),
+        })
+        .expect("client B correction");
+    assert_eq!(
+        correction.source_event_id.as_deref(),
+        Some("evt-correction-1")
+    );
+    let updates = server.state.lock().unwrap().memory_updates.clone();
+    let last = updates.last().expect("memory update sent");
+    assert!(last.contains(r#""supersedes":"mem-a1""#));
+    assert!(last.contains(r#""sharing":"personal_cloud""#));
+    assert!(last.contains(r#""account_id":"acct-a""#));
+    assert!(last.contains(r#""project_id":"release-watch""#));
+    assert!(last.contains(r#""agent_id":"assistant-configured""#));
+
+    // A late, older event must not overwrite the newer correction or broaden sharing.
+    let reqs_before_stale = server.state.lock().unwrap().requests;
+    let stale = client_a.correct_memory(&CorrectionRequest {
+        action: CorrectionAction::Correct,
+        target_id: "mem-a1".into(),
+        content: "Prefer old verbose prose".into(),
+        source_event_id: "evt-stale-0".into(),
+        captured_at: "2027-01-01T00:00:00Z".into(),
+        scope: scope_a1.clone(),
+        sharing: MemorySharing::TeamShared,
+        source_ref: "evt-stale-0".into(),
+    });
+    assert!(matches!(stale, Err(ServiceError::Conflict { .. })));
+    assert_eq!(server.state.lock().unwrap().requests, reqs_before_stale + 1);
+    assert_eq!(
+        server.state.lock().unwrap().memory_updates.last(),
+        updates.last()
+    );
+
+    let corrected = scoped_candidate(
+        "mem-a1",
+        "Prefer concise numbered bullets",
+        MemoryClass::UserApproved,
+        MemorySharing::PersonalCloud,
+        &scope_a1,
+        "evt-correction-1",
+        false,
+    );
+    assert!(matches!(
+        evaluate_recall(&corrected, &scope_a1, None),
+        RecallDecision::Recall { .. }
+    ));
+    assert_eq!(
+        evaluate_recall(&retired, &scope_a1, None),
+        RecallDecision::Reject {
+            reason: RecallRejection::Retired
+        }
+    );
+
+    // Retire path must not accept replacement content.
+    let reqs_before_reject = server.state.lock().unwrap().requests;
+    assert!(
+        client_b
+            .correct_memory(&CorrectionRequest {
+                action: CorrectionAction::Retire,
+                target_id: "retire-me".into(),
+                content: "sneaky new fact".into(),
+                source_event_id: "evt-retire-bad".into(),
+                captured_at: "2027-01-01T00:00:03Z".into(),
+                scope: scope_a1.clone(),
+                sharing: MemorySharing::LocalOnly,
+                source_ref: "evt-retire-bad".into(),
+            })
+            .is_err()
+    );
+    assert_eq!(server.state.lock().unwrap().requests, reqs_before_reject);
+    client_b
+        .correct_memory(&CorrectionRequest {
+            action: CorrectionAction::Retire,
+            target_id: "retire-me".into(),
+            content: String::new(),
+            source_event_id: "evt-retire-1".into(),
+            captured_at: "2027-01-01T00:00:03Z".into(),
+            scope: scope_a1.clone(),
+            sharing: MemorySharing::LocalOnly,
+            source_ref: "evt-retire-1".into(),
+        })
+        .expect("explicit retirement");
+    assert!(
+        server
+            .state
+            .lock()
+            .unwrap()
+            .retired_memories
+            .contains("retire-me")
+    );
+
+    // Goal continuity: one goal with two similarly named goals across accounts
+    // produces exactly one follow-up for the current task revision on reconnect.
+    let goal = Goal {
+        id: "goal-release-watch".into(),
+        scope: "brief.write".into(),
+        active: true,
+        allow_proactive: true,
+    };
+    let trigger = Trigger {
+        id: "trig-due".into(),
+        goal_id: goal.id.clone(),
+        idempotency_key: "idem-due-r3".into(),
+        requested_scope: goal.scope.clone(),
+        actionable: true,
+    };
+    let mut cli = CliClientAdapter::new();
+    let mut panel = PanelClientAdapter::new();
+    cli.disconnect();
+    assert!(matches!(
+        service_a
+            .handle_goal_trigger(
+                &goal,
+                "sess-product",
+                &trigger,
+                "Check release evidence",
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("delegation"),
+        TriggerResult::Delegated { .. }
+    ));
+    assert_eq!(server.state.lock().unwrap().dispatch_count, 1);
+
+    let current_goal = scoped_candidate(
+        "goal-r3",
+        "Watch release v0.1.0",
+        MemoryClass::CurrentGoal,
+        MemorySharing::PersonalCloud,
+        &scope_a1,
+        "evt-goal-r3",
+        false,
+    );
+    let mut stale_goal = current_goal.clone();
+    stale_goal.task_revision = Some(2);
+    let mut current_with_revision = current_goal;
+    current_with_revision.task_revision = Some(3);
+    assert_eq!(
+        evaluate_recall(&stale_goal, &scope_a1, Some(3)),
+        RecallDecision::Reject {
+            reason: RecallRejection::StaleTaskRevision {
+                expected: 2,
+                current: 3
+            }
+        }
+    );
+    assert!(matches!(
+        evaluate_recall(&current_with_revision, &scope_a1, Some(3)),
+        RecallDecision::Recall { .. }
+    ));
+    assert_eq!(
+        evaluate_recall(&current_with_revision, &scope_b1, Some(3)),
+        RecallDecision::Reject {
+            reason: RecallRejection::ScopeMismatch
+        }
+    );
+
+    assert_eq!(cli.reconnect(&service_a, "sess-product").unwrap(), 1);
+    assert_eq!(panel.reconnect(&service_a, "sess-product").unwrap(), 1);
+    assert_eq!(
+        cli.current_projection().unwrap().refs,
+        panel.current_projection().unwrap().refs
+    );
     assert_eq!(server.state.lock().unwrap().dispatch_count, 1);
 }

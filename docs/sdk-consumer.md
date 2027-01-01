@@ -23,11 +23,28 @@ manifest; it is explicitly marked `publish = false` in its package manifest.
 | default (none) | `CUEMESH_TARGET_VERSION` metadata only |
 | `policy` | Quiet-by-default product decision and revisioned trigger evaluation |
 | `projection` | Upstream identity references and surface projection views |
+| `memory` | Provenance-aware recall explanations and user correction/retirement/forget payload construction |
 | `service` | Thin `UpstreamAuthority` service facade plus `cli` / `panel` disposable client adapters (`policy`, `projection`) |
-| `http-adapter` | Opt-in synchronous HTTP/1.1 authority adapter restricted to loopback endpoints (`service`) |
+| `http-adapter` | Opt-in synchronous HTTP/1.1 authority adapter restricted to loopback endpoints (`service`, `memory`) |
 
 No feature starts a daemon, scheduler, task executor, or CLI program. Execution
 and permission authority remain exclusively in CueMesh.
+
+## Provenance-aware memory recall and correction
+
+`memory::evaluate_recall` decides whether a caller-supplied candidate may be
+recalled in an exact `(account_id, project_id, agent_id)` scope. It returns a
+user-visible `RecallExplanation` carrying the source reference, timestamp,
+sharing policy, and scope; observations and transient conversation evidence are
+never promoted to durable facts, retired or superseded candidates never
+resurface, raw secret strings are rejected, and a task-bound current-goal
+candidate must match the current authoritative task revision.
+
+`CueMeshHttpAuthority::correct_memory` validates a `CorrectionRequest` and
+forwards a `correct`, `retire`, or `forget` update to the upstream memory
+endpoint. Sharing is carried verbatim and never widened; retire/forget requests
+cannot carry replacement content. Durable storage, conflict resolution, and
+authorization remain with the upstream authority.
 
 ## Install from a candidate source artifact
 
