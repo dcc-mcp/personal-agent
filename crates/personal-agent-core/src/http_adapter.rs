@@ -11,9 +11,11 @@
 //! permitted.
 //!
 //! Identity-bound memory corrections (`correct`/`retire`/`forget`) require an
-//! explicit `features.memory_id_bound_mutations = true` runtime flag and a
-//! non-empty receipt; released CueMesh `v0.19.0` lacks this capability and
-//! fails closed before any mutation `POST`.
+//! explicit `features.memory_id_bound_mutations = true` runtime flag, a numeric
+//! `memory_revision` preflight, and an authoritative receipt proving the
+//! requested target ID, action, and expected post-mutation revision; released
+//! CueMesh `v0.19.0` lacks this capability and fails closed before any mutation
+//! `POST`.
 //!
 //! This adapter never mints task/receipt identities, never stores credentials
 //! beyond the caller-supplied bearer token, and rejects non-loopback URLs.
@@ -222,12 +224,29 @@ pub struct MemoryUpdateRequest {
     pub supersedes: Option<String>,
 }
 
-/// Receipt returned by `POST /api/v1/personal/{agent_id}/memory/update`.
+/// Authoritative receipt returned by
+/// `POST /api/v1/personal/{agent_id}/memory/update` for an identity-bound
+/// correction (`correct`/`retire`/`forget`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemoryUpdateReceipt {
     pub invalidated: u64,
     pub removed: u64,
     pub source_event_id: Option<String>,
+    /// Target memory ID echoed by the authority, when present.
+    pub applied_id: Option<String>,
+    /// Authoritative revision of the applied mutation, when present.
+    pub revision: Option<u64>,
+}
+
+/// Identity-, action-, and revision-binding expected from an authoritative
+/// memory update receipt before an ID-bound correction can be reported as
+/// applied. `expected_revision` is the resulting authoritative revision
+/// (`current + 1` from the read-only runtime preflight).
+#[derive(Clone, Copy)]
+struct MemoryUpdateExpectation<'a> {
+    target_id: &'a str,
+    action: &'a str,
+    expected_revision: u64,
 }
 
 /// Configuration for [`CueMeshHttpAuthority`].
@@ -1146,9 +1165,10 @@ impl CueMeshHttpAuthority {
     /// Boundary validation rejects malformed scope, empty content on a
     /// correction, new content on retire/forget, and raw secret material before
     /// any HTTP request is sent. A read-only runtime preflight then requires
-    /// `features.memory_id_bound_mutations = true`, and a non-empty `invalidated`
-    /// or `removed` receipt is required before reporting success, so released
-    /// CueMesh `v0.19.0` never reports a silent no-op as an applied correction.
+    /// `features.memory_id_bound_mutations = true`, and the authoritative
+    /// receipt must prove the requested target ID, action, and numeric revision
+    /// before reporting success, so released CueMesh `v0.19.0` never reports a
+    /// silent no-op as an applied correction.
     /// Sharing is carried verbatim and never widened.
     pub fn correct_memory(
         &self,
@@ -1162,25 +1182,35 @@ impl CueMeshHttpAuthority {
                 reason: "memory correction agent scope does not match adapter agent_id".into(),
             });
         }
-        self.ensure_memory_correction_support(&payload.action, &payload.supersedes)?;
+        let expected_revision =
+            self.ensure_memory_correction_support(&payload.action, &payload.supersedes)?;
         let body = memory_payload_to_json(&payload);
-        self.post_memory_update(&body, Some(&payload.supersedes))
+        self.post_memory_update(
+            &body,
+            Some(MemoryUpdateExpectation {
+                target_id: &payload.supersedes,
+                action: &payload.action,
+                expected_revision,
+            }),
+        )
     }
 
     /// Read-only preflight verifying that the upstream authority supports
-    /// identity- and revision-bound memory corrections before any mutation.
+    /// identity- and revision-bound memory corrections before any mutation,
+    /// returning the expected post-mutation authoritative revision.
     ///
     /// Released CueMesh `v0.19.0` accepts only `remember`, `forget`, and `topic`
     /// actions and routes `forget` to keyword deletion (`content`), so a
     /// `correct`/`retire`/`forget` payload carrying `supersedes` would either be
     /// rejected or silently applied as a no-op. Never translates a record ID to
     /// a keyword, never infers capability from HTTP `2xx`, and requires an
-    /// explicit runtime feature flag plus a non-empty valid receipt after POST.
+    /// explicit runtime feature flag plus a numeric `memory_revision` from which
+    /// the resulting `revision` in the authoritative receipt can be proven.
     fn ensure_memory_correction_support(
         &self,
         action: &str,
         target_id: &str,
-    ) -> Result<(), ServiceError> {
+    ) -> Result<u64, ServiceError> {
         let runtime = self.request_json("GET", "/api/v1/runtime", None, None, None)?;
         let supported = runtime
             .get("features")
@@ -1196,13 +1226,29 @@ impl CueMeshHttpAuthority {
                 applied_id: None,
             });
         }
-        Ok(())
+        let current_revision = runtime.get("memory_revision").and_then(JsonValue::as_u64);
+        let Some(current) = current_revision else {
+            return Err(ServiceError::UnsupportedCapability {
+                capability: "memory.id_bound_mutations",
+                reason: format!(
+                    "authority runtime omitted a numeric `memory_revision`; refusing `{action}` for memory `{target_id}` before mutation"
+                ),
+                applied_id: None,
+            });
+        };
+        current.checked_add(1).ok_or_else(|| ServiceError::UnsupportedCapability {
+            capability: "memory.id_bound_mutations",
+            reason: format!(
+                "authority runtime `memory_revision` overflows; refusing `{action}` for memory `{target_id}` before mutation"
+            ),
+            applied_id: None,
+        })
     }
 
     fn post_memory_update(
         &self,
         body: &str,
-        target_id: Option<&str>,
+        expected: Option<MemoryUpdateExpectation<'_>>,
     ) -> Result<MemoryUpdateReceipt, ServiceError> {
         let path = format!(
             "/api/v1/personal/{}/memory/update",
@@ -1217,17 +1263,55 @@ impl CueMeshHttpAuthority {
             .get("removed")
             .and_then(JsonValue::as_u64)
             .unwrap_or(0);
-        if target_id.is_some() && invalidated == 0 && removed == 0 {
-            return Err(ServiceError::UnsupportedCapability {
-                capability: "memory.id_bound_mutations",
-                reason: "authority returned HTTP 200 without a valid `invalidated` or `removed` receipt; refusing to report a silent no-op as a successful memory correction".into(),
-                applied_id: target_id.map(str::to_string),
+        if let Some(expected) = expected {
+            let applied_id = value.get_str("applied_id").map(str::to_string);
+            let revision = value.get("revision").and_then(JsonValue::as_u64);
+            if invalidated == 0 && removed == 0 {
+                return Err(ServiceError::UnsupportedCapability {
+                    capability: "memory.id_bound_mutations",
+                    reason: format!(
+                        "authority returned HTTP 200 with zero `invalidated` and `removed` counts; refusing to report `{action}` for memory `{target_id}` as applied (unknown / not applied — no proof of mutation)",
+                        action = expected.action,
+                        target_id = expected.target_id
+                    ),
+                    // Zero / no-op response contains no proof of application.
+                    applied_id: None,
+                });
+            }
+            let mismatch = if applied_id.as_deref() != Some(expected.target_id) {
+                Some("did not echo the requested target `applied_id`")
+            } else if value.get_str("action") != Some(expected.action) {
+                Some("did not echo the requested `action`")
+            } else if revision != Some(expected.expected_revision) {
+                Some("did not echo the expected authoritative `revision`")
+            } else {
+                None
+            };
+            if let Some(reason) = mismatch {
+                return Err(ServiceError::UnsupportedCapability {
+                    capability: "memory.id_bound_mutations",
+                    reason: format!(
+                        "authority {reason}; refusing to report `{action}` for memory `{target_id}` as applied (the mutation may already have occurred — inspect upstream state)",
+                        action = expected.action,
+                        target_id = expected.target_id
+                    ),
+                    applied_id,
+                });
+            }
+            return Ok(MemoryUpdateReceipt {
+                invalidated,
+                removed,
+                source_event_id: value.get_str("source_event_id").map(str::to_string),
+                applied_id,
+                revision,
             });
         }
         Ok(MemoryUpdateReceipt {
             invalidated,
             removed,
             source_event_id: value.get_str("source_event_id").map(str::to_string),
+            applied_id: None,
+            revision: value.get("revision").and_then(JsonValue::as_u64),
         })
     }
 

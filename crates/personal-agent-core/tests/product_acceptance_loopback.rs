@@ -73,6 +73,8 @@ struct AcceptanceState {
     memory_versions: BTreeMap<String, String>,
     memory_id_bound_mutations: bool,
     memory_no_op_receipt: bool,
+    memory_receipt_override: Option<String>,
+    runtime_override: Option<String>,
     requests: usize,
     dispatch_count: usize,
 }
@@ -207,11 +209,15 @@ fn route(
     let path = target.split('?').next().unwrap_or(target);
 
     if method == "GET" && path == "/api/v1/runtime" {
+        if let Some(override_body) = &guard.runtime_override {
+            return (200, override_body.clone());
+        }
         let flag = guard.memory_id_bound_mutations;
+        let memory_revision = guard.memory_versions.len() as u64;
         return (
             200,
             format!(
-                r#"{{"product":"CueMesh","version":"0.19.0","api_version":"v1","features":{{"memory_id_bound_mutations":{flag}}}}}"#
+                r#"{{"product":"CueMesh","version":"0.19.0","api_version":"v1","features":{{"memory_id_bound_mutations":{flag}}},"memory_revision":{memory_revision}}}"#
             ),
         );
     }
@@ -554,11 +560,15 @@ fn route(
             );
         }
         guard.memory_updates.push(body.to_string());
+        if let Some(override_body) = &guard.memory_receipt_override {
+            // Synthetic receipt mode does not advance authoritative state.
+            return (200, override_body.clone());
+        }
         guard
             .memory_versions
             .insert(target.clone(), captured_at.clone());
         if matches!(action.as_str(), "retire" | "forget") {
-            guard.retired_memories.insert(target);
+            guard.retired_memories.insert(target.clone());
         }
         let (invalidated, removed) = if guard.memory_no_op_receipt {
             (0, 0)
@@ -569,10 +579,11 @@ fn route(
                 _ => (0, 0),
             }
         };
+        let revision = guard.memory_versions.len() as u64;
         return (
             200,
             format!(
-                r#"{{"invalidated":{invalidated},"removed":{removed},"source_event_id":"{evt}"}}"#
+                r#"{{"invalidated":{invalidated},"removed":{removed},"source_event_id":"{evt}","applied_id":"{target}","action":"{action}","revision":{revision}}}"#
             ),
         );
     }
@@ -1307,7 +1318,8 @@ fn id_bound_memory_mutations_fail_closed_on_released_v0190_authority() {
     assert!(server.state.lock().unwrap().memory_updates.is_empty());
 
     // Even a future-compatible authority advertising the flag must never turn a
-    // zero-receipt HTTP 200 into a reported successful mutation.
+    // zero-receipt HTTP 200 into a reported successful mutation, nor claim the
+    // requested ID was applied without authoritative proof.
     server.state.lock().unwrap().memory_id_bound_mutations = true;
     server.state.lock().unwrap().memory_no_op_receipt = true;
     let err = authority
@@ -1317,7 +1329,7 @@ fn id_bound_memory_mutations_fail_closed_on_released_v0190_authority() {
             content: String::new(),
             source_event_id: "evt-noop-receipt".into(),
             captured_at: "2027-01-01T00:00:11Z".into(),
-            scope,
+            scope: scope.clone(),
             sharing: MemorySharing::PersonalCloud,
             source_ref: "evt-noop-receipt".into(),
         })
@@ -1327,10 +1339,176 @@ fn id_bound_memory_mutations_fail_closed_on_released_v0190_authority() {
             err,
             ServiceError::UnsupportedCapability {
                 capability: "memory.id_bound_mutations",
-                applied_id: Some(ref id),
+                applied_id: None,
                 ..
-            } if id == "mem-a1"
+            }
         ),
-        "expected UnsupportedCapability with applied target ID, got {err:?}"
+        "expected UnsupportedCapability without unproven applied ID, got {err:?}"
     );
+    server.state.lock().unwrap().memory_no_op_receipt = false;
+}
+
+/// Synthetic negative contract test for future-compatible authorities: a
+/// positive `invalidated`/`removed` count alone is never proof that the
+/// requested memory identity, action, and authoritative revision were applied.
+/// No real memory or account is contacted.
+#[test]
+fn id_bound_memory_receipt_requires_matching_target_action_and_revision() {
+    let server = AcceptanceServer::start();
+    server.state.lock().unwrap().memory_id_bound_mutations = true;
+    let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &server.base_url,
+        ASSISTANT_ID,
+        VALID_TOKEN,
+    ))
+    .expect("authority");
+    let scope = MemoryScope::new("acct-a", "release-watch", "assistant-configured");
+    let valid = r#"{"invalidated":1,"removed":0,"source_event_id":"evt-proof","applied_id":"mem-a1","action":"correct","revision":1}"#;
+    let negative_receipts = [
+        (
+            "missing target ID",
+            r#"{"invalidated":1,"removed":0,"source_event_id":"evt-proof","action":"correct","revision":1}"#,
+            None,
+        ),
+        (
+            "mismatched target ID",
+            r#"{"invalidated":1,"removed":0,"source_event_id":"evt-proof","applied_id":"mem-other","action":"correct","revision":1}"#,
+            Some("mem-other"),
+        ),
+        (
+            "mismatched action",
+            r#"{"invalidated":0,"removed":1,"source_event_id":"evt-proof","applied_id":"mem-a1","action":"retire","revision":1}"#,
+            Some("mem-a1"),
+        ),
+        (
+            "missing revision",
+            r#"{"invalidated":1,"removed":0,"source_event_id":"evt-proof","applied_id":"mem-a1","action":"correct"}"#,
+            Some("mem-a1"),
+        ),
+        (
+            "mismatched revision",
+            r#"{"invalidated":1,"removed":0,"source_event_id":"evt-proof","applied_id":"mem-a1","action":"correct","revision":2}"#,
+            Some("mem-a1"),
+        ),
+    ];
+
+    let mut seq = 0;
+    for (label, receipt, expected_applied_id) in negative_receipts {
+        seq += 1;
+        server.state.lock().unwrap().memory_receipt_override = Some(receipt.into());
+        let err = authority
+            .correct_memory(&CorrectionRequest {
+                action: CorrectionAction::Correct,
+                target_id: "mem-a1".into(),
+                content: "Prefer concise numbered bullets".into(),
+                source_event_id: format!("evt-proof-{seq}"),
+                captured_at: format!("2027-01-01T00:00:{seq:02}Z"),
+                scope: scope.clone(),
+                sharing: MemorySharing::PersonalCloud,
+                source_ref: format!("evt-proof-{seq}"),
+            })
+            .expect_err("mismatched authoritative receipt must fail closed");
+        assert!(
+            matches!(
+                err,
+                ServiceError::UnsupportedCapability {
+                    capability: "memory.id_bound_mutations",
+                    ..
+                }
+            ),
+            "{label}: expected UnsupportedCapability, got {err:?}"
+        );
+        match (&err, expected_applied_id) {
+            (ServiceError::UnsupportedCapability { applied_id, .. }, Some(expected)) => {
+                assert_eq!(applied_id.as_deref(), Some(expected), "{label}")
+            }
+            (ServiceError::UnsupportedCapability { applied_id, .. }, None) => {
+                assert_eq!(applied_id, &None, "{label}")
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    // A fully matching authoritative receipt succeeds and carries its proof.
+    server.state.lock().unwrap().memory_receipt_override = Some(valid.into());
+    let ok = authority
+        .correct_memory(&CorrectionRequest {
+            action: CorrectionAction::Correct,
+            target_id: "mem-a1".into(),
+            content: "Prefer concise numbered bullets".into(),
+            source_event_id: "evt-proof-ok".into(),
+            captured_at: "2027-01-01T00:00:20Z".into(),
+            scope,
+            sharing: MemorySharing::PersonalCloud,
+            source_ref: "evt-proof-ok".into(),
+        })
+        .expect("matching authoritative receipt");
+    assert_eq!(ok.invalidated, 1);
+    assert_eq!(ok.removed, 0);
+    assert_eq!(ok.applied_id.as_deref(), Some("mem-a1"));
+    assert_eq!(ok.revision, Some(1));
+    assert_eq!(ok.source_event_id.as_deref(), Some("evt-proof"));
+}
+
+/// Synthetic negative contract test: a capability flag without an authoritative
+/// numeric `memory_revision` cannot prove which revision a subsequent receipt
+/// applied, so the mutation is refused before any `POST`.
+#[test]
+fn id_bound_memory_requires_authoritative_revision_preflight() {
+    let server = AcceptanceServer::start();
+    server.state.lock().unwrap().memory_id_bound_mutations = true;
+    server.state.lock().unwrap().memory_no_op_receipt = false;
+    let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &server.base_url,
+        ASSISTANT_ID,
+        VALID_TOKEN,
+    ))
+    .expect("authority");
+    let scope = MemoryScope::new("acct-a", "release-watch", "assistant-configured");
+    let missing_revision = r#"{"product":"CueMesh","version":"0.19.0","api_version":"v1","features":{"memory_id_bound_mutations":true}}"#;
+    server.state.lock().unwrap().runtime_override = Some(missing_revision.into());
+    let requests_before = server.state.lock().unwrap().requests;
+
+    let err = authority
+        .correct_memory(&CorrectionRequest {
+            action: CorrectionAction::Correct,
+            target_id: "mem-a1".into(),
+            content: "Prefer concise numbered bullets".into(),
+            source_event_id: "evt-no-rev-preflight".into(),
+            captured_at: "2027-01-01T00:00:30Z".into(),
+            scope: scope.clone(),
+            sharing: MemorySharing::PersonalCloud,
+            source_ref: "evt-no-rev-preflight".into(),
+        })
+        .expect_err("missing authoritative memory_revision must fail closed");
+    assert!(
+        matches!(
+            err,
+            ServiceError::UnsupportedCapability {
+                capability: "memory.id_bound_mutations",
+                applied_id: None,
+                ..
+            }
+        ),
+        "expected pre-mutation UnsupportedCapability, got {err:?}"
+    );
+    assert_eq!(server.state.lock().unwrap().requests, requests_before + 1);
+    assert!(server.state.lock().unwrap().memory_updates.is_empty());
+
+    // After the preflight advertises a numeric revision, the matching receipt succeeds.
+    server.state.lock().unwrap().runtime_override = None;
+    let ok = authority
+        .correct_memory(&CorrectionRequest {
+            action: CorrectionAction::Correct,
+            target_id: "mem-a1".into(),
+            content: "Prefer concise numbered bullets".into(),
+            source_event_id: "evt-rev-preflight-ok".into(),
+            captured_at: "2027-01-01T00:00:31Z".into(),
+            scope,
+            sharing: MemorySharing::PersonalCloud,
+            source_ref: "evt-rev-preflight-ok".into(),
+        })
+        .expect("authoritative revision preflight");
+    assert_eq!(ok.applied_id.as_deref(), Some("mem-a1"));
+    assert_eq!(ok.revision, Some(1));
 }

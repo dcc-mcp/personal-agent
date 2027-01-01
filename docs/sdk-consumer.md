@@ -44,10 +44,14 @@ eligible without a task revision.
 
 `CueMeshHttpAuthority::correct_memory` validates a `CorrectionRequest` and,
 after a read-only runtime preflight requiring
-`features.memory_id_bound_mutations = true`, forwards a `correct`, `retire`, or
-`forget` update to the upstream memory endpoint. A non-empty `invalidated` or
-`removed` receipt is required before reporting success; missing/zero receipts
-fail closed with `ServiceError::UnsupportedCapability`. Sharing is carried
+`features.memory_id_bound_mutations = true` and a numeric `memory_revision`,
+forwards a `correct`, `retire`, or `forget` update to the upstream memory
+endpoint. Success requires a positive `invalidated` or `removed` count plus an
+authoritative receipt echoing the requested `applied_id`, `action`, and the
+expected post-mutation `revision` (`memory_revision + 1` from preflight);
+missing, zero, or mismatched proof fails closed with
+`ServiceError::UnsupportedCapability` and never presents the requested target
+ID as applied. Sharing is carried
 verbatim and never widened; retire/forget requests cannot carry replacement
 content. Durable storage, conflict resolution, and authorization remain with
 the upstream authority. Released CueMesh `v0.19.0` does not advertise this
