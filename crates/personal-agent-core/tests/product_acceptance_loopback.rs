@@ -71,6 +71,8 @@ struct AcceptanceState {
     memory_updates: Vec<String>,
     retired_memories: BTreeSet<String>,
     memory_versions: BTreeMap<String, String>,
+    memory_id_bound_mutations: bool,
+    memory_no_op_receipt: bool,
     requests: usize,
     dispatch_count: usize,
 }
@@ -203,6 +205,16 @@ fn route(
     }
 
     let path = target.split('?').next().unwrap_or(target);
+
+    if method == "GET" && path == "/api/v1/runtime" {
+        let flag = guard.memory_id_bound_mutations;
+        return (
+            200,
+            format!(
+                r#"{{"product":"CueMesh","version":"0.19.0","api_version":"v1","features":{{"memory_id_bound_mutations":{flag}}}}}"#
+            ),
+        );
+    }
     let query = target.split('?').nth(1).unwrap_or("");
 
     if method == "GET" && path == "/api/v1/agents" {
@@ -529,9 +541,20 @@ fn route(
         if matches!(action.as_str(), "retire" | "forget") {
             guard.retired_memories.insert(target);
         }
+        let (invalidated, removed) = if guard.memory_no_op_receipt {
+            (0, 0)
+        } else {
+            match action.as_str() {
+                "correct" => (1, 0),
+                "retire" | "forget" => (0, 1),
+                _ => (0, 0),
+            }
+        };
         return (
             200,
-            format!(r#"{{"invalidated":0,"removed":0,"source_event_id":"{evt}"}}"#),
+            format!(
+                r#"{{"invalidated":{invalidated},"removed":{removed},"source_event_id":"{evt}"}}"#
+            ),
         );
     }
 
@@ -871,6 +894,7 @@ fn scoped_candidate(
 #[test]
 fn provenance_scoped_recall_correction_and_goal_continuity_across_two_clients() {
     let server = AcceptanceServer::start();
+    server.state.lock().unwrap().memory_id_bound_mutations = true;
     let client_a = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
         &server.base_url,
         ASSISTANT_ID,
@@ -1015,7 +1039,8 @@ fn provenance_scoped_recall_correction_and_goal_continuity_across_two_clients() 
         source_ref: "evt-stale-0".into(),
     });
     assert!(matches!(stale, Err(ServiceError::Conflict { .. })));
-    assert_eq!(server.state.lock().unwrap().requests, reqs_before_stale + 1);
+    // One read-only capability preflight plus one rejected mutation POST.
+    assert_eq!(server.state.lock().unwrap().requests, reqs_before_stale + 2);
     assert_eq!(
         server.state.lock().unwrap().memory_updates.last(),
         updates.last()
@@ -1175,4 +1200,85 @@ fn provenance_scoped_recall_correction_and_goal_continuity_across_two_clients() 
         panel.current_projection().unwrap().refs
     );
     assert_eq!(server.state.lock().unwrap().dispatch_count, 1);
+}
+
+/// Synthetic negative contract test: released CueMesh `v0.19.0` only supports
+/// `remember`/`forget`/`topic` and treats `forget` content as a keyword, so
+/// ID-bound corrections must fail closed before any mutation request. No real
+/// memory or account is contacted.
+#[test]
+fn id_bound_memory_mutations_fail_closed_on_released_v0190_authority() {
+    let server = AcceptanceServer::start();
+    let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &server.base_url,
+        ASSISTANT_ID,
+        VALID_TOKEN,
+    ))
+    .expect("authority");
+    let scope = MemoryScope::new("acct-a", "release-watch", "assistant-configured");
+    let cases = [
+        (CorrectionAction::Correct, "Updated preference"),
+        (CorrectionAction::Retire, ""),
+        (CorrectionAction::Forget, ""),
+    ];
+    let requests_before = server.state.lock().unwrap().requests;
+
+    for (action, content) in cases {
+        let err = authority
+            .correct_memory(&CorrectionRequest {
+                action,
+                target_id: "mem-a1".into(),
+                content: content.into(),
+                source_event_id: format!("evt-released-{action:?}"),
+                captured_at: "2027-01-01T00:00:10Z".into(),
+                scope: scope.clone(),
+                sharing: MemorySharing::PersonalCloud,
+                source_ref: "evt-released".into(),
+            })
+            .expect_err("released v0.19.0 authority must reject ID-bound mutations");
+        assert!(
+            matches!(
+                err,
+                ServiceError::UnsupportedCapability {
+                    capability: "memory.id_bound_mutations",
+                    applied_id: None,
+                    ..
+                }
+            ),
+            "expected pre-mutation UnsupportedCapability, got {err:?}"
+        );
+    }
+
+    // Only the three read-only runtime preflights were sent; zero mutation POSTs.
+    assert_eq!(server.state.lock().unwrap().requests, requests_before + 3);
+    assert!(server.state.lock().unwrap().memory_updates.is_empty());
+    assert!(server.state.lock().unwrap().retired_memories.is_empty());
+
+    // Even a future-compatible authority advertising the flag must never turn a
+    // zero-receipt HTTP 200 into a reported successful mutation.
+    server.state.lock().unwrap().memory_id_bound_mutations = true;
+    server.state.lock().unwrap().memory_no_op_receipt = true;
+    let err = authority
+        .correct_memory(&CorrectionRequest {
+            action: CorrectionAction::Forget,
+            target_id: "mem-a1".into(),
+            content: String::new(),
+            source_event_id: "evt-noop-receipt".into(),
+            captured_at: "2027-01-01T00:00:11Z".into(),
+            scope,
+            sharing: MemorySharing::PersonalCloud,
+            source_ref: "evt-noop-receipt".into(),
+        })
+        .expect_err("zero-receipt HTTP 200 must fail closed");
+    assert!(
+        matches!(
+            err,
+            ServiceError::UnsupportedCapability {
+                capability: "memory.id_bound_mutations",
+                applied_id: Some(ref id),
+                ..
+            } if id == "mem-a1"
+        ),
+        "expected UnsupportedCapability with applied target ID, got {err:?}"
+    );
 }

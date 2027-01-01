@@ -10,6 +10,11 @@
 //! `ServiceError::RevisionConflict`. Unconditional writes and runs remain
 //! permitted.
 //!
+//! Identity-bound memory corrections (`correct`/`retire`/`forget`) require an
+//! explicit `features.memory_id_bound_mutations = true` runtime flag and a
+//! non-empty receipt; released CueMesh `v0.19.0` lacks this capability and
+//! fails closed before any mutation `POST`.
+//!
 //! This adapter never mints task/receipt identities, never stores credentials
 //! beyond the caller-supplied bearer token, and rejects non-loopback URLs.
 
@@ -1132,7 +1137,7 @@ impl CueMeshHttpAuthority {
             payload.insert("supersedes".into(), JsonValue::String(supersedes.clone()));
         }
         let body = JsonValue::Object(payload).to_json_string();
-        self.post_memory_update(&body)
+        self.post_memory_update(&body, None)
     }
 
     /// Validate and forward an explicit user correction, retirement, or forget
@@ -1140,7 +1145,11 @@ impl CueMeshHttpAuthority {
     ///
     /// Boundary validation rejects malformed scope, empty content on a
     /// correction, new content on retire/forget, and raw secret material before
-    /// any HTTP request is sent. Sharing is carried verbatim and never widened.
+    /// any HTTP request is sent. A read-only runtime preflight then requires
+    /// `features.memory_id_bound_mutations = true`, and a non-empty `invalidated`
+    /// or `removed` receipt is required before reporting success, so released
+    /// CueMesh `v0.19.0` never reports a silent no-op as an applied correction.
+    /// Sharing is carried verbatim and never widened.
     pub fn correct_memory(
         &self,
         request: &CorrectionRequest,
@@ -1153,25 +1162,71 @@ impl CueMeshHttpAuthority {
                 reason: "memory correction agent scope does not match adapter agent_id".into(),
             });
         }
+        self.ensure_memory_correction_support(&payload.action, &payload.supersedes)?;
         let body = memory_payload_to_json(&payload);
-        self.post_memory_update(&body)
+        self.post_memory_update(&body, Some(&payload.supersedes))
     }
 
-    fn post_memory_update(&self, body: &str) -> Result<MemoryUpdateReceipt, ServiceError> {
+    /// Read-only preflight verifying that the upstream authority supports
+    /// identity- and revision-bound memory corrections before any mutation.
+    ///
+    /// Released CueMesh `v0.19.0` accepts only `remember`, `forget`, and `topic`
+    /// actions and routes `forget` to keyword deletion (`content`), so a
+    /// `correct`/`retire`/`forget` payload carrying `supersedes` would either be
+    /// rejected or silently applied as a no-op. Never translates a record ID to
+    /// a keyword, never infers capability from HTTP `2xx`, and requires an
+    /// explicit runtime feature flag plus a non-empty valid receipt after POST.
+    fn ensure_memory_correction_support(
+        &self,
+        action: &str,
+        target_id: &str,
+    ) -> Result<(), ServiceError> {
+        let runtime = self.request_json("GET", "/api/v1/runtime", None, None, None)?;
+        let supported = runtime
+            .get("features")
+            .and_then(|features| features.get("memory_id_bound_mutations"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        if !supported {
+            return Err(ServiceError::UnsupportedCapability {
+                capability: "memory.id_bound_mutations",
+                reason: format!(
+                    "authority runtime did not advertise `features.memory_id_bound_mutations = true`; refusing `{action}` for memory `{target_id}` before mutation"
+                ),
+                applied_id: None,
+            });
+        }
+        Ok(())
+    }
+
+    fn post_memory_update(
+        &self,
+        body: &str,
+        target_id: Option<&str>,
+    ) -> Result<MemoryUpdateReceipt, ServiceError> {
         let path = format!(
             "/api/v1/personal/{}/memory/update",
             encode_path_segment(&self.agent_id)
         );
         let value = self.request_json("POST", &path, None, Some(body), None)?;
+        let invalidated = value
+            .get("invalidated")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        let removed = value
+            .get("removed")
+            .and_then(JsonValue::as_u64)
+            .unwrap_or(0);
+        if target_id.is_some() && invalidated == 0 && removed == 0 {
+            return Err(ServiceError::UnsupportedCapability {
+                capability: "memory.id_bound_mutations",
+                reason: "authority returned HTTP 200 without a valid `invalidated` or `removed` receipt; refusing to report a silent no-op as a successful memory correction".into(),
+                applied_id: target_id.map(str::to_string),
+            });
+        }
         Ok(MemoryUpdateReceipt {
-            invalidated: value
-                .get("invalidated")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
-            removed: value
-                .get("removed")
-                .and_then(JsonValue::as_u64)
-                .unwrap_or(0),
+            invalidated,
+            removed,
             source_event_id: value.get_str("source_event_id").map(str::to_string),
         })
     }

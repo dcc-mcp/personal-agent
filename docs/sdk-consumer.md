@@ -40,15 +40,19 @@ never promoted to durable facts, retired or superseded candidates never
 resurface, raw secret strings are rejected, and a task-bound current-goal
 candidate must match the current authoritative task revision.
 
-`CueMeshHttpAuthority::correct_memory` validates a `CorrectionRequest` and
-constructs and forwards a `correct`, `retire`, or `forget` update to the
-upstream memory endpoint. Sharing is carried verbatim and never widened;
-retire/forget requests cannot carry replacement content. Durable storage,
-conflict resolution, and authorization remain with the upstream authority.
-Live compatibility of `retire`/`forget` wire payloads with released CueMesh
-`v0.19.0` is **unverified** (see the version compatibility table); do not rely
-on these actions against a released authority until the upstream memory-update
-contract is aligned and live acceptance evidence exists.
+`CueMeshHttpAuthority::correct_memory` validates a `CorrectionRequest` and,
+after a read-only runtime preflight requiring
+`features.memory_id_bound_mutations = true`, forwards a `correct`, `retire`, or
+`forget` update to the upstream memory endpoint. A non-empty `invalidated` or
+`removed` receipt is required before reporting success; missing/zero receipts
+fail closed with `ServiceError::UnsupportedCapability`. Sharing is carried
+verbatim and never widened; retire/forget requests cannot carry replacement
+content. Durable storage, conflict resolution, and authorization remain with
+the upstream authority. Released CueMesh `v0.19.0` does not advertise this
+capability, so all three actions fail closed before any mutation `POST` and no
+ID is translated to a keyword (see the version compatibility table). Keep the
+`#21` acceptance open until an upstream identity contract and a real disposable
+cross-client readback exist.
 
 ## Install from a candidate source artifact
 
