@@ -6,7 +6,7 @@
 //! schedules work. Upstream availability is reported verbatim; simulated
 //! fixture data is never presented as an actual provider readiness result.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Lifecycle state of the upstream discovery snapshot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,24 +176,56 @@ fn json_string(value: &str) -> String {
     out
 }
 
-fn installed_command_ids_from(value: &crate::http_wire::JsonValue) -> Vec<String> {
-    value
-        .get("installed_commands")
-        .and_then(crate::http_wire::JsonValue::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get_str("id"))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+use crate::http_wire::JsonValue;
+
+fn optional_bool(value: Option<&JsonValue>, field: &str) -> Result<Option<bool>, String> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(format!("field `{field}` must be a boolean")),
+    }
 }
 
-fn control_keys(value: Option<&crate::http_wire::JsonValue>) -> BTreeSet<String> {
+fn optional_str<'a>(value: Option<&'a JsonValue>, field: &str) -> Result<Option<&'a str>, String> {
     match value {
-        Some(crate::http_wire::JsonValue::Object(map)) => map.keys().cloned().collect(),
-        _ => BTreeSet::new(),
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::String(text)) => Ok(Some(text.as_str())),
+        Some(_) => Err(format!("field `{field}` must be a string")),
+    }
+}
+
+fn optional_object<'a>(
+    value: Option<&'a JsonValue>,
+    field: &str,
+) -> Result<Option<&'a BTreeMap<String, JsonValue>>, String> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(value @ JsonValue::Object(_)) => Ok(value.as_object()),
+        Some(_) => Err(format!("field `{field}` must be an object")),
+    }
+}
+
+fn optional_array<'a>(
+    value: Option<&'a JsonValue>,
+    field: &str,
+) -> Result<&'a [JsonValue], String> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(&[]),
+        Some(JsonValue::Array(items)) => Ok(items.as_slice()),
+        Some(_) => Err(format!("field `{field}` must be an array")),
+    }
+}
+
+fn unsupported_snapshot(value: &JsonValue) -> FirstRunReadiness {
+    FirstRunReadiness {
+        state: ReadinessState::UnsupportedSnapshot,
+        discovery: DiscoveryState::Unknown,
+        execution_host: value.get_str("execution_host").map(str::to_string),
+        default_agent_id: None,
+        recommendation_pending: false,
+        installed_commands: Vec::new(),
+        local_runtimes: Vec::new(),
+        entrypoints: Vec::new(),
     }
 }
 
@@ -202,82 +234,80 @@ fn control_keys(value: Option<&crate::http_wire::JsonValue>) -> BTreeSet<String>
 ///
 /// Payloads lacking the v0.20.0 `local_discovery` object are classified as
 /// `UnsupportedSnapshot` so callers never mistake an older authority for a
-/// host with no installed runtimes.
+/// host with no installed runtimes. Present fields with invalid types are
+/// rejected instead of being downgraded into `Ready` or `NoRuntime` claims.
 pub fn project_first_run_readiness(raw: &str) -> Result<FirstRunReadiness, String> {
     let value = crate::http_wire::parse_json(raw)?;
-    let local_discovery = match value.get("local_discovery") {
-        Some(crate::http_wire::JsonValue::Object(_)) => value.get("local_discovery"),
-        _ => {
-            return Ok(FirstRunReadiness {
-                state: ReadinessState::UnsupportedSnapshot,
-                discovery: DiscoveryState::Unknown,
-                execution_host: value.get_str("execution_host").map(str::to_string),
-                default_agent_id: None,
-                recommendation_pending: false,
-                installed_commands: installed_command_ids_from(&value),
-                local_runtimes: Vec::new(),
-                entrypoints: Vec::new(),
-            });
-        }
+    let Some(local_discovery) = optional_object(value.get("local_discovery"), "local_discovery")?
+    else {
+        return Ok(unsupported_snapshot(&value));
     };
 
-    let discovery = match value.get("discovery_pending").and_then(|v| v.as_bool()) {
+    let discovery = match optional_bool(value.get("discovery_pending"), "discovery_pending")? {
         Some(true) => DiscoveryState::Pending,
         Some(false) => DiscoveryState::Settled,
         None => DiscoveryState::Unknown,
     };
 
-    let local_runtimes: Vec<LocalRuntimeReadiness> = local_discovery
-        .and_then(|v| v.get("runtimes"))
-        .and_then(crate::http_wire::JsonValue::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let id = item.get_str("id")?.to_string();
-                    Some(LocalRuntimeReadiness {
-                        id,
-                        name: item.get_str("name").map(str::to_string),
-                        installed: item
-                            .get("installed")
-                            .and_then(crate::http_wire::JsonValue::as_bool)
-                            .unwrap_or(false),
-                        availability: item.get_str("availability").map(str::to_string),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut local_runtimes = Vec::new();
+    for item in optional_array(local_discovery.get("runtimes"), "local_discovery.runtimes")? {
+        let object = optional_object(Some(item), "local_discovery.runtimes[]")?
+            .ok_or("local_discovery.runtimes[] must be an object")?;
+        let Some(id) = optional_str(object.get("id"), "local_discovery.runtimes[].id")? else {
+            return Err("local_discovery.runtimes[].id must be a string".into());
+        };
+        let installed = optional_bool(
+            object.get("installed"),
+            "local_discovery.runtimes[].installed",
+        )?
+        .unwrap_or(false);
+        let availability = optional_str(
+            object.get("availability"),
+            "local_discovery.runtimes[].availability",
+        )?
+        .map(str::to_string);
+        local_runtimes.push(LocalRuntimeReadiness {
+            id: id.to_string(),
+            name: optional_str(object.get("name"), "local_discovery.runtimes[].name")?
+                .map(str::to_string),
+            installed,
+            availability,
+        });
+    }
 
     let mut entrypoints = Vec::new();
-    if let Some(runtimes) = value
-        .get("runtimes")
-        .and_then(crate::http_wire::JsonValue::as_array)
-    {
-        for runtime in runtimes {
-            let Some(agent_id) = runtime.get_str("agent_id") else {
-                continue;
-            };
-            if let Some(entries) = runtime
-                .get("entrypoints")
-                .and_then(crate::http_wire::JsonValue::as_object)
-            {
-                for (protocol, entry) in entries {
-                    entrypoints.push(EntrypointReadiness {
-                        agent_id: agent_id.to_string(),
-                        protocol: protocol.clone(),
-                        transport: entry.get_str("transport").map(str::to_string),
-                        configured: entry
-                            .get("configured")
-                            .and_then(crate::http_wire::JsonValue::as_bool)
-                            .unwrap_or(false),
-                        available: entry
-                            .get("available")
-                            .and_then(crate::http_wire::JsonValue::as_bool)
-                            .unwrap_or(false),
-                        controls: control_keys(entry.get("controls")),
-                    });
-                }
+    for runtime in optional_array(value.get("runtimes"), "runtimes")? {
+        let object =
+            optional_object(Some(runtime), "runtimes[]")?.ok_or("runtimes[] must be an object")?;
+        let Some(agent_id) = optional_str(object.get("agent_id"), "runtimes[].agent_id")? else {
+            return Err("runtimes[].agent_id must be a string".into());
+        };
+        if let Some(entries) = optional_object(object.get("entrypoints"), "runtimes[].entrypoints")?
+        {
+            for (protocol, entry) in entries {
+                let entry_object =
+                    optional_object(Some(entry), "runtimes[].entrypoints.<protocol>")?
+                        .ok_or("runtimes[].entrypoints.<protocol> must be an object")?;
+                entrypoints.push(EntrypointReadiness {
+                    agent_id: agent_id.to_string(),
+                    protocol: protocol.clone(),
+                    transport: optional_str(
+                        entry_object.get("transport"),
+                        "runtimes[].entrypoints.<protocol>.transport",
+                    )?
+                    .map(str::to_string),
+                    configured: optional_bool(
+                        entry_object.get("configured"),
+                        "runtimes[].entrypoints.<protocol>.configured",
+                    )?
+                    .unwrap_or(false),
+                    available: optional_bool(
+                        entry_object.get("available"),
+                        "runtimes[].entrypoints.<protocol>.available",
+                    )?
+                    .unwrap_or(false),
+                    controls: control_keys(entry_object.get("controls"))?,
+                });
             }
         }
     }
@@ -300,28 +330,72 @@ pub fn project_first_run_readiness(raw: &str) -> Result<FirstRunReadiness, Strin
     Ok(FirstRunReadiness {
         state,
         discovery,
-        execution_host: value.get_str("execution_host").map(str::to_string),
-        default_agent_id: value.get_str("default_agent_id").map(str::to_string),
-        recommendation_pending: value
-            .get("recommendation_pending")
-            .and_then(crate::http_wire::JsonValue::as_bool)
-            .unwrap_or(false),
-        installed_commands: installed_command_ids_from(&value),
+        execution_host: optional_str(value.get("execution_host"), "execution_host")?
+            .map(str::to_string),
+        default_agent_id: optional_str(value.get("default_agent_id"), "default_agent_id")?
+            .map(str::to_string),
+        recommendation_pending: optional_bool(
+            value.get("recommendation_pending"),
+            "recommendation_pending",
+        )?
+        .unwrap_or(false),
+        installed_commands: installed_commands_from(&value)?,
         local_runtimes,
         entrypoints,
     })
+}
+
+fn installed_commands_from(value: &JsonValue) -> Result<Vec<String>, String> {
+    let mut ids = Vec::new();
+    for item in optional_array(value.get("installed_commands"), "installed_commands")? {
+        let object = optional_object(Some(item), "installed_commands[]")?
+            .ok_or("installed_commands[] must be an object")?;
+        let Some(id) = optional_str(object.get("id"), "installed_commands[].id")? else {
+            return Err("installed_commands[].id must be a string".into());
+        };
+        ids.push(id.to_string());
+    }
+    Ok(ids)
+}
+
+fn control_keys(value: Option<&JsonValue>) -> Result<BTreeSet<String>, String> {
+    Ok(
+        optional_object(value, "runtimes[].entrypoints.<protocol>.controls")?
+            .map(|map| map.keys().cloned().collect())
+            .unwrap_or_default(),
+    )
 }
 
 /// Extract only the installed command IDs from a `GET /api/v1/runtimes`
 /// payload as declared by `installed_commands`.
 pub fn installed_command_ids(raw: &str) -> Result<Vec<String>, String> {
     let value = crate::http_wire::parse_json(raw)?;
-    Ok(installed_command_ids_from(&value))
+    installed_commands_from(&value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn present_fields_with_wrong_types_are_rejected() {
+        let cases = [
+            r#"{"local_discovery":{"runtimes":[]},"discovery_pending":"true","runtimes":[{"agent_id":"a","entrypoints":{"acp":{"available":true}}}]}"#,
+            r#"{"local_discovery":{"runtimes":"invalid"}}"#,
+            r#"{"local_discovery":{"runtimes":[{"id":"codex","installed":"yes"}]}}"#,
+            r#"{"local_discovery":{"runtimes":[]},"runtimes":"invalid"}"#,
+            r#"{"local_discovery":{"runtimes":[]},"installed_commands":[{"id":7}]}"#,
+            r#"{"local_discovery":{"runtimes":[]},"default_agent_id":42}"#,
+            r#"{"local_discovery":{"runtimes":[]},"recommendation_pending":"false"}"#,
+        ];
+        for raw in cases {
+            assert!(
+                project_first_run_readiness(raw).is_err(),
+                "malformed discovery evidence must fail closed: {raw}"
+            );
+            assert!(installed_command_ids(raw).is_err() || !raw.contains("installed_commands"));
+        }
+    }
 
     #[test]
     fn older_snapshot_fails_closed_as_unsupported() {
