@@ -29,13 +29,19 @@ values pass preflight and may return `ServiceError::RevisionConflict`).
   - `projection`: upstream identity references and surface views;
   - `service`: thin `UpstreamAuthority` facade with two disposable client
     adapters (`cli`, `panel`);
+  - `readiness`: provider-neutral first-run runtime and model readiness
+    projection over the read-only CueMesh `v0.20.0` `GET /api/v1/runtimes`
+    snapshot (`discovery_pending`, `local_discovery.runtimes`, `runtimes[].entrypoints`,
+    `installed_commands`, `default_agent_id`); no session launch, account access,
+    credential storage, or scheduler;
   - `http-adapter`: opt-in synchronous HTTP/1.1 adapter restricted to loopback
     CueMesh `v0.19.0` personal, schedule-revision, notification, user-task,
     discovery, subagent, and memory endpoints with fail-closed capability
     negotiation before conditional schedule `POST` (legacy `0.18.0`, explicit
     `false`, or undeclared servers without numeric `revision` evidence return
     `UnsupportedCapability`; numeric `revision` records allow the conditional
-    request, which may return `RevisionConflict`).
+    request, which may return `RevisionConflict`). Also exposes read-only
+    `first_run_readiness(refresh)` projecting the `v0.20.0` discovery snapshot.
 - Deterministic CI on Ubuntu and Windows plus local `vx just check` covering
   each feature combination and the full workspace.
 - Versioned source distribution (`0.1.0-candidate.1`) with SHA-256 provenance

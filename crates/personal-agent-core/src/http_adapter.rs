@@ -30,6 +30,7 @@ use crate::http_wire::{
 };
 use crate::memory::{CorrectionRequest, MemoryUpdatePayload, build_correction};
 use crate::projection::{TaskPhase, UpstreamReferences};
+use crate::readiness::{FirstRunReadiness, project_first_run_readiness};
 use crate::service::{
     DelegationRecord, DelegationRequest, ServiceError, SessionSnapshot, TaskIntent, TaskIntentHint,
     UpstreamAuthority,
@@ -955,6 +956,23 @@ impl CueMeshHttpAuthority {
                 })
             })
             .collect())
+    }
+
+    /// Project first-run runtime and model readiness from the read-only
+    /// `GET /api/v1/runtimes` snapshot (`?refresh=true` to request a new probe).
+    ///
+    /// This method starts no session and mutates no provider or account state.
+    /// `refresh = true` only asks the upstream CueMesh service to refresh its
+    /// bounded 4-concurrent local discovery probes.
+    pub fn first_run_readiness(&self, refresh: bool) -> Result<FirstRunReadiness, ServiceError> {
+        let path = if refresh {
+            "/api/v1/runtimes?refresh=true"
+        } else {
+            "/api/v1/runtimes"
+        };
+        let value = self.request_json("GET", path, None, None, None)?;
+        project_first_run_readiness(&value.to_json_string())
+            .map_err(|reason| ServiceError::Transport { reason })
     }
 
     /// List registered bots via `GET /api/v1/bots`.
