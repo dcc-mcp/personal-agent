@@ -129,12 +129,12 @@ pub struct MemoryCandidate {
 
 impl MemoryCandidate {
     /// Returns true when the candidate has a well-formed identity, non-empty
-    /// content, valid provenance, and (for goal state) no task identity.
+    /// content, valid provenance, and no blank task identity when one is bound.
     pub fn is_well_formed(&self) -> bool {
         !self.id.trim().is_empty()
             && !self.content.trim().is_empty()
             && self.provenance.is_valid()
-            && (self.class != MemoryClass::CurrentGoal || self.task_id.is_none())
+            && self.task_id.as_ref().is_none_or(|id| !id.trim().is_empty())
     }
 
     fn belongs_to(&self, scope: &MemoryScope) -> bool {
@@ -152,6 +152,7 @@ pub enum RecallRejection {
     ObservationNotPromoted,
     ConversationEvidenceNotPromoted,
     RawSecretContent,
+    MissingCurrentTaskRevision,
     StaleTaskRevision { expected: u64, current: u64 },
 }
 
@@ -167,6 +168,12 @@ impl fmt::Display for RecallRejection {
                 write!(f, "transient conversation evidence is not a durable fact")
             }
             Self::RawSecretContent => write!(f, "candidate contains raw secret material"),
+            Self::MissingCurrentTaskRevision => {
+                write!(
+                    f,
+                    "current task revision is required for a revision-bound candidate"
+                )
+            }
             Self::StaleTaskRevision { expected, current } => {
                 write!(
                     f,
@@ -182,6 +189,7 @@ impl fmt::Display for RecallRejection {
 pub enum CorrectionError {
     EmptyField(&'static str),
     InvalidScope,
+    UnexpectedContent,
     RawSecretContent,
 }
 
@@ -190,6 +198,7 @@ impl fmt::Display for CorrectionError {
         match self {
             Self::EmptyField(field) => write!(f, "field `{field}` must not be empty"),
             Self::InvalidScope => write!(f, "memory scope is incomplete"),
+            Self::UnexpectedContent => write!(f, "retire and forget must not carry content"),
             Self::RawSecretContent => write!(f, "memory content contains raw secret material"),
         }
     }
@@ -206,7 +215,6 @@ pub struct RecallExplanation {
     pub captured_at: String,
     pub sharing: MemorySharing,
     pub scope: MemoryScope,
-    pub supersedes: Option<String>,
 }
 
 /// Read-only recall decision for a single candidate.
@@ -254,10 +262,12 @@ pub fn evaluate_recall(
             return reject(RecallRejection::ConversationEvidenceNotPromoted);
         }
     }
-    if let (Some(expected), Some(current)) = (candidate.task_revision, current_task_revision)
-        && expected != current
-    {
-        return reject(RecallRejection::StaleTaskRevision { expected, current });
+    match (candidate.task_revision, current_task_revision) {
+        (Some(_), None) => return reject(RecallRejection::MissingCurrentTaskRevision),
+        (Some(expected), Some(current)) if expected != current => {
+            return reject(RecallRejection::StaleTaskRevision { expected, current });
+        }
+        _ => {}
     }
 
     RecallDecision::Recall {
@@ -268,7 +278,6 @@ pub fn evaluate_recall(
             captured_at: candidate.provenance.captured_at.clone(),
             sharing: candidate.provenance.sharing,
             scope: candidate.provenance.scope.clone(),
-            supersedes: None,
         },
     }
 }
@@ -346,10 +355,11 @@ pub fn build_correction(
         return Err(CorrectionError::InvalidScope);
     }
     let content = request.content.trim();
-    if (content.is_empty() && request.action == CorrectionAction::Correct)
-        || (!content.is_empty() && request.action != CorrectionAction::Correct)
-    {
+    if content.is_empty() && request.action == CorrectionAction::Correct {
         return Err(CorrectionError::EmptyField("content"));
+    }
+    if !content.is_empty() && request.action != CorrectionAction::Correct {
+        return Err(CorrectionError::UnexpectedContent);
     }
     if contains_raw_secret(content) {
         return Err(CorrectionError::RawSecretContent);
@@ -358,15 +368,15 @@ pub fn build_correction(
     Ok(MemoryUpdatePayload {
         action: request.action.as_wire().into(),
         content: content.to_owned(),
-        source_event_id: request.source_event_id.clone(),
-        captured_at: request.captured_at.clone(),
-        supersedes: request.target_id.clone(),
+        source_event_id: request.source_event_id.trim().to_owned(),
+        captured_at: request.captured_at.trim().to_owned(),
+        supersedes: request.target_id.trim().to_owned(),
         memory_class: MemoryClass::UserApproved.as_wire().into(),
         sharing: request.sharing.as_wire().into(),
-        account_id: request.scope.account_id.clone(),
-        project_id: request.scope.project_id.clone(),
-        agent_id: request.scope.agent_id.clone(),
-        source_ref: request.source_ref.clone(),
+        account_id: request.scope.account_id.trim().to_owned(),
+        project_id: request.scope.project_id.trim().to_owned(),
+        agent_id: request.scope.agent_id.trim().to_owned(),
+        source_ref: request.source_ref.trim().to_owned(),
     })
 }
 
@@ -480,6 +490,29 @@ mod tests {
             evaluate_recall(&goal, &scope(), Some(2)),
             RecallDecision::Recall { .. }
         ));
+        assert_eq!(
+            evaluate_recall(&goal, &scope(), None),
+            RecallDecision::Reject {
+                reason: RecallRejection::MissingCurrentTaskRevision
+            }
+        );
+
+        let mut task_bound = goal;
+        task_bound.task_id = Some("task-3".into());
+        assert!(task_bound.is_well_formed());
+        assert!(matches!(
+            evaluate_recall(&task_bound, &scope(), Some(2)),
+            RecallDecision::Recall { .. }
+        ));
+        let mut blank_task = task_bound;
+        blank_task.task_id = Some("  ".into());
+        assert!(!blank_task.is_well_formed());
+        assert_eq!(
+            evaluate_recall(&blank_task, &scope(), Some(2)),
+            RecallDecision::Reject {
+                reason: RecallRejection::MalformedCandidate
+            }
+        );
     }
 
     #[test]
@@ -539,11 +572,21 @@ mod tests {
     }
 
     #[test]
-    fn correction_preserves_sharing_and_supersedes_target() {
-        let payload = build_correction(&correction(CorrectionAction::Correct, "Prefer paragraphs"))
-            .expect("correction");
+    fn correction_preserves_sharing_and_trims_boundary_fields() {
+        let mut req = correction(CorrectionAction::Correct, "  Prefer paragraphs  ");
+        req.target_id = "  mem-1  ".into();
+        req.source_event_id = "  evt-2  ".into();
+        req.captured_at = "  2027-01-01T00:00:02Z  ".into();
+        req.source_ref = "  evt-2  ".into();
+        req.scope = MemoryScope::new("  acct-a  ", " project-a ", "agent-a ");
+
+        let payload = build_correction(&req).expect("correction");
         assert_eq!(payload.action, "correct");
+        assert_eq!(payload.content, "Prefer paragraphs");
         assert_eq!(payload.supersedes, "mem-1");
+        assert_eq!(payload.source_event_id, "evt-2");
+        assert_eq!(payload.captured_at, "2027-01-01T00:00:02Z");
+        assert_eq!(payload.source_ref, "evt-2");
         assert_eq!(payload.sharing, "local_only");
         assert_eq!(payload.account_id, "acct-a");
         assert_eq!(payload.project_id, "project-a");
@@ -555,7 +598,7 @@ mod tests {
         for action in [CorrectionAction::Retire, CorrectionAction::Forget] {
             assert_eq!(
                 build_correction(&correction(action, "Prefer paragraphs")),
-                Err(CorrectionError::EmptyField("content"))
+                Err(CorrectionError::UnexpectedContent)
             );
             let payload = build_correction(&correction(action, "")).expect("retirement");
             assert_eq!(payload.action, action.as_wire());

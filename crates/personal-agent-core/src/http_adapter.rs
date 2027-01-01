@@ -1148,6 +1148,11 @@ impl CueMeshHttpAuthority {
         let payload = build_correction(request).map_err(|err| ServiceError::Conflict {
             reason: err.to_string(),
         })?;
+        if payload.agent_id.trim() != self.agent_id.trim() {
+            return Err(ServiceError::Conflict {
+                reason: "memory correction agent scope does not match adapter agent_id".into(),
+            });
+        }
         let body = memory_payload_to_json(&payload);
         self.post_memory_update(&body)
     }

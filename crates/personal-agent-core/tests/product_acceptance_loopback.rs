@@ -1039,22 +1039,35 @@ fn provenance_scoped_recall_correction_and_goal_continuity_across_two_clients() 
         }
     );
 
-    // Retire path must not accept replacement content.
+    // Retire path must not accept replacement content, and cross-agent scope
+    // must be rejected before any HTTP request is sent.
     let reqs_before_reject = server.state.lock().unwrap().requests;
-    assert!(
-        client_b
-            .correct_memory(&CorrectionRequest {
-                action: CorrectionAction::Retire,
-                target_id: "retire-me".into(),
-                content: "sneaky new fact".into(),
-                source_event_id: "evt-retire-bad".into(),
-                captured_at: "2027-01-01T00:00:03Z".into(),
-                scope: scope_a1.clone(),
-                sharing: MemorySharing::LocalOnly,
-                source_ref: "evt-retire-bad".into(),
-            })
-            .is_err()
-    );
+    assert!(matches!(
+        client_b.correct_memory(&CorrectionRequest {
+            action: CorrectionAction::Retire,
+            target_id: "retire-me".into(),
+            content: "sneaky new fact".into(),
+            source_event_id: "evt-retire-bad".into(),
+            captured_at: "2027-01-01T00:00:03Z".into(),
+            scope: scope_a1.clone(),
+            sharing: MemorySharing::LocalOnly,
+            source_ref: "evt-retire-bad".into(),
+        }),
+        Err(ServiceError::Conflict { .. })
+    ));
+    assert!(matches!(
+        client_b.correct_memory(&CorrectionRequest {
+            action: CorrectionAction::Correct,
+            target_id: "mem-a1".into(),
+            content: "Cross-agent correction".into(),
+            source_event_id: "evt-wrong-agent".into(),
+            captured_at: "2027-01-01T00:00:04Z".into(),
+            scope: scope_a2.clone(),
+            sharing: MemorySharing::PersonalCloud,
+            source_ref: "evt-wrong-agent".into(),
+        }),
+        Err(ServiceError::Conflict { .. })
+    ));
     assert_eq!(server.state.lock().unwrap().requests, reqs_before_reject);
     client_b
         .correct_memory(&CorrectionRequest {
@@ -1122,8 +1135,10 @@ fn provenance_scoped_recall_correction_and_goal_continuity_across_two_clients() 
         false,
     );
     let mut stale_goal = current_goal.clone();
+    stale_goal.task_id = Some("task-r3".into());
     stale_goal.task_revision = Some(2);
     let mut current_with_revision = current_goal;
+    current_with_revision.task_id = Some("task-r3".into());
     current_with_revision.task_revision = Some(3);
     assert_eq!(
         evaluate_recall(&stale_goal, &scope_a1, Some(3)),
@@ -1132,6 +1147,12 @@ fn provenance_scoped_recall_correction_and_goal_continuity_across_two_clients() 
                 expected: 2,
                 current: 3
             }
+        }
+    );
+    assert_eq!(
+        evaluate_recall(&current_with_revision, &scope_a1, None),
+        RecallDecision::Reject {
+            reason: RecallRejection::MissingCurrentTaskRevision
         }
     );
     assert!(matches!(
