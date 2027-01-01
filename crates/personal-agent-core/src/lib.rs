@@ -36,3 +36,8 @@ pub mod http_adapter;
 /// live-call session contracts shared by Desktop and Skydive clients.
 #[cfg(feature = "voice")]
 pub mod voice;
+
+/// Surface-neutral provenance-aware memory recall, explanations, and
+/// user-driven correction requests forwarded to the upstream authority.
+#[cfg(feature = "memory")]
+pub mod memory;
