@@ -34,10 +34,26 @@ memory, and permission authority.
 | none (default) | Target upstream version metadata only |
 | policy | Quiet-by-default product decision and scoped trigger evaluation |
 | projection | Upstream identity references and surface projection views |
+| readiness | Provider-neutral first-run runtime/model readiness projection over read-only CueMesh `v0.20.0` `GET /api/v1/runtimes` snapshots, preserving upstream `availability` verbatim and failing closed on older payloads |
 | voice | Zero-dependency surface-neutral voice hygiene, script-drift detection, speech audio conditioning (noise gate + AGC), 32 KiB user Custom Instructions, bounded session-window tracker, and live-call rejection/effort contracts shared by Desktop and Skydive clients |
 | memory | Provenance-aware recall gating by account/project/agent scope, `local_only`/`personal_cloud`/`team_shared` policy, user-visible explanation, no observation-only promotion, and typed correction/retire/forget payloads |
 | service | Thin service facade over `UpstreamAuthority` plus two disposable client adapters (`cli`, `panel`) |
-| http-adapter | Opt-in synchronous HTTP/1.1 loopback adapter implementing `UpstreamAuthority` against CueMesh `v0.19.0` personal, schedule-revision (`expected_revision`), notification, user-task, discovery (`agents`/`runtimes`/`bots`), subagent (`assign`/`children`/`cancel`), and provenance-scoped memory update endpoints (zero extra dependencies; fails closed with `UnsupportedCapability` before conditional schedule `POST` on legacy `v0.18.0` or authorities lacking capability/numeric-revision evidence; unconditional writes and runs remain allowed) |
+| http-adapter | Opt-in synchronous HTTP/1.1 loopback adapter implementing `UpstreamAuthority` against CueMesh `v0.19.0` personal, schedule-revision (`expected_revision`), notification, user-task, discovery (`agents`/`runtimes`/`bots`), subagent (`assign`/`children`/`cancel`), and provenance-scoped memory update endpoints, plus read-only `first_run_readiness(refresh)` projecting CueMesh `v0.20.0` `/api/v1/runtimes` (zero extra dependencies; fails closed with `UnsupportedCapability` before conditional schedule `POST` on legacy `v0.18.0` or authorities lacking capability/numeric-revision evidence; unconditional writes and runs remain allowed) |
+
+## First-run readiness boundary
+
+`readiness::project_first_run_readiness` and `CueMeshHttpAuthority::first_run_readiness`
+only classify fields reported by the upstream `GET /api/v1/runtimes` snapshot.
+`discovery_pending = true` or `availability = "checking"` yields `Checking`;
+otherwise an available entrypoint yields `Ready`, installed-but-unavailable
+runtimes yield `SetupNeeded`, and an empty snapshot yields `NoRuntime`.
+Snapshots without `local_discovery` yield `UnsupportedSnapshot` instead of being
+misread as "no installed runtime". Auto is a recommendation hint derived from
+upstream `default_agent_id` and availability, never a silently selected runtime,
+and CueMesh remains the sole execution, task, and permission authority. Tests in
+`first_run_readiness_loopback.rs` are synthetic protocol fixtures and never
+claim real provider readiness; real account, installation, and same-thread
+Desktop acceptance remain separate scoped gates.
 
 No default feature can launch a live task, contact an account, configure a
 model, or enable permissions. When the opt-in `http-adapter` feature is

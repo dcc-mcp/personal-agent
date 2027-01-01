@@ -8,6 +8,9 @@
 /// Target released CueMesh authority version for the integration adapter.
 pub const CUEMESH_TARGET_VERSION: &str = "0.19.0";
 
+/// Read-only runtime discovery contract introduced by CueMesh `v0.20.0`.
+pub const CUEMESH_READINESS_TARGET_VERSION: &str = "0.20.0";
+
 /// Product policy describes whether to propose an action. It is not a grant.
 #[cfg(feature = "policy")]
 pub mod policy;
@@ -24,13 +27,18 @@ pub mod service;
 #[cfg(feature = "service")]
 pub mod adapters;
 
-/// Minimal zero-dependency HTTP/1.1 loopback and JSON wire helpers.
-#[cfg(feature = "http-adapter")]
+/// Minimal zero-dependency JSON wire helpers for read-only contracts.
+#[cfg(any(feature = "http-adapter", feature = "readiness"))]
 mod http_wire;
 
 /// Opt-in synchronous HTTP authority adapter for an isolated loopback CueMesh service.
 #[cfg(feature = "http-adapter")]
 pub mod http_adapter;
+
+/// Provider-neutral first-run runtime and model readiness projection over the
+/// read-only CueMesh `v0.20.0` `/api/v1/runtimes` contract.
+#[cfg(feature = "readiness")]
+pub mod readiness;
 
 /// Surface-neutral voice hygiene, audio conditioning, custom instructions, and
 /// live-call session contracts shared by Desktop and Skydive clients.

@@ -4,10 +4,14 @@
 //! dependencies and never introduces `unsafe` code or non-loopback egress.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "http-adapter")]
 use std::io::{Read, Write};
+#[cfg(feature = "http-adapter")]
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(feature = "http-adapter")]
 use std::time::Duration;
 
+#[cfg(feature = "http-adapter")]
 use crate::service::ServiceError;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +40,7 @@ impl JsonValue {
         }
     }
 
+    #[cfg(feature = "http-adapter")]
     pub(crate) fn as_i64(&self) -> Option<i64> {
         match self {
             Self::UInt(n) => i64::try_from(*n).ok(),
@@ -48,6 +53,7 @@ impl JsonValue {
         }
     }
 
+    #[cfg(feature = "http-adapter")]
     pub(crate) fn as_u64(&self) -> Option<u64> {
         match self {
             Self::UInt(n) => Some(*n),
@@ -76,12 +82,21 @@ impl JsonValue {
         self.get(key).and_then(Self::as_str)
     }
 
+    pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, JsonValue>> {
+        match self {
+            Self::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "http-adapter")]
     pub(crate) fn to_json_string(&self) -> String {
         let mut out = String::new();
         self.write_to(&mut out);
         out
     }
 
+    #[cfg(feature = "http-adapter")]
     fn write_to(&self, out: &mut String) {
         match self {
             Self::Null => out.push_str("null"),
@@ -126,6 +141,7 @@ impl JsonValue {
     }
 }
 
+#[cfg(feature = "http-adapter")]
 fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
@@ -397,6 +413,7 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+#[cfg(feature = "http-adapter")]
 #[derive(Clone, Debug)]
 pub(crate) struct LoopbackEndpoint {
     pub(crate) host: String,
@@ -405,6 +422,7 @@ pub(crate) struct LoopbackEndpoint {
     pub(crate) base_path: String,
 }
 
+#[cfg(feature = "http-adapter")]
 impl LoopbackEndpoint {
     pub(crate) fn parse(base_url: &str) -> Result<Self, ServiceError> {
         let trimmed = base_url.trim().trim_end_matches('/');
@@ -465,6 +483,7 @@ impl LoopbackEndpoint {
     }
 }
 
+#[cfg(feature = "http-adapter")]
 fn parse_port(port_part: &str) -> Result<u16, ServiceError> {
     if port_part.is_empty() {
         return Ok(80);
@@ -479,11 +498,13 @@ fn parse_port(port_part: &str) -> Result<u16, ServiceError> {
     })
 }
 
+#[cfg(feature = "http-adapter")]
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
 }
 
+#[cfg(feature = "http-adapter")]
 pub(crate) fn validate_header_value(field: &'static str, value: &str) -> Result<(), ServiceError> {
     if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(ServiceError::Transport {
@@ -493,6 +514,7 @@ pub(crate) fn validate_header_value(field: &'static str, value: &str) -> Result<
     Ok(())
 }
 
+#[cfg(feature = "http-adapter")]
 pub(crate) fn validate_request_target(
     field: &'static str,
     value: &str,
@@ -505,6 +527,7 @@ pub(crate) fn validate_request_target(
     Ok(())
 }
 
+#[cfg(feature = "http-adapter")]
 pub(crate) fn send_request(
     endpoint: &LoopbackEndpoint,
     method: &str,
@@ -592,6 +615,7 @@ pub(crate) fn send_request(
     parse_http_response(&raw)
 }
 
+#[cfg(feature = "http-adapter")]
 fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ServiceError> {
     let header_end = raw
         .windows(4)
@@ -654,6 +678,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ServiceError> {
     Ok(HttpResponse { status, body })
 }
 
+#[cfg(feature = "http-adapter")]
 fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, ServiceError> {
     let mut out = Vec::new();
     loop {
@@ -698,6 +723,7 @@ fn decode_chunked_body(mut data: &[u8]) -> Result<Vec<u8>, ServiceError> {
     }
 }
 
+#[cfg(feature = "http-adapter")]
 pub(crate) fn encode_path_segment(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {

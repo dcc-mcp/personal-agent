@@ -4,12 +4,19 @@
 //! verifies that a legacy/unknown authority fails closed before any conditional
 //! write is sent. No real account, network service, or model call is used.
 
-use personal_agent_core::CUEMESH_TARGET_VERSION;
+use personal_agent_core::{CUEMESH_READINESS_TARGET_VERSION, CUEMESH_TARGET_VERSION};
+use personal_agent_core::readiness::ReadinessState;
 use personal_agent_core::http_adapter::{CueMeshHttpAuthority, HttpAdapterConfig, ScheduleRequest};
 use personal_agent_core::service::ServiceError;
 
 fn main() {
     assert_eq!(CUEMESH_TARGET_VERSION, "0.19.0");
+    assert_eq!(CUEMESH_READINESS_TARGET_VERSION, "0.20.0");
+    let projected = personal_agent_core::readiness::project_first_run_readiness(
+        r#"{"execution_host":"service","discovery_pending":false,"recommendation_pending":false,"default_agent_id":null,"installed_commands":[],"local_discovery":{"runtimes":[]},"runtimes":[]}"#,
+    )
+    .expect("v0.20.0 snapshot");
+    assert_eq!(projected.state, ReadinessState::NoRuntime);
     let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
         "http://127.0.0.1:1",
         "clean-consumer-agent",

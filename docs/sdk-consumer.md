@@ -24,11 +24,28 @@ manifest; it is explicitly marked `publish = false` in its package manifest.
 | `policy` | Quiet-by-default product decision and revisioned trigger evaluation |
 | `projection` | Upstream identity references and surface projection views |
 | `memory` | Provenance-aware recall explanations and user correction/retirement/forget payload construction |
+| `readiness` | Provider-neutral first-run runtime/model readiness projection over read-only CueMesh `v0.20.0` `GET /api/v1/runtimes` snapshots |
 | `service` | Thin `UpstreamAuthority` service facade plus `cli` / `panel` disposable client adapters (`policy`, `projection`) |
 | `http-adapter` | Opt-in synchronous HTTP/1.1 authority adapter restricted to loopback endpoints (`service`, `memory`) |
 
 No feature starts a daemon, scheduler, task executor, or CLI program. Execution
 and permission authority remain exclusively in CueMesh.
+
+## First-run readiness projection
+
+`readiness::project_first_run_readiness` consumes a `GET /api/v1/runtimes`
+snapshot from CueMesh `v0.20.0` and returns `FirstRunReadiness` with a
+provider-neutral `ReadinessState` (`Ready`, `Checking`, `SetupNeeded`,
+`NoRuntime`, or `UnsupportedSnapshot`). The `local_discovery.runtimes`
+`availability` strings (`available`, `checking`, `needs_login`,
+`needs_configuration`, `needs_verification`, `unavailable`, `missing`) are
+preserved verbatim so a UI can distinguish setup, login, verification, and
+offline states without scraping account data. `CueMeshHttpAuthority::first_run_readiness`
+calls the same endpoint read-only; `refresh = true` asks the upstream service
+to start its bounded local re-probe (`GET /api/v1/runtimes?refresh=true`) and
+still starts no session or prompt. Payloads without `local_discovery` fail closed
+as `UnsupportedSnapshot`, and synthetic fixtures are clearly separated from
+actual upstream readiness.
 
 ## Provenance-aware memory recall and correction
 
