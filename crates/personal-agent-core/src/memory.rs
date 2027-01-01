@@ -386,6 +386,11 @@ fn contains_raw_secret(content: &str) -> bool {
     let lowered = content.to_ascii_lowercase();
     let mut after_bearer = false;
     for token in lowered.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-') {
+        // Repeated separators yield empty or punctuation-only tokens that must
+        // not clear the bearer marker before the credential arrives.
+        if !token.bytes().any(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
         if is_credential_token(token) || (after_bearer && is_plausible_secret_body(token)) {
             return true;
         }
@@ -571,6 +576,8 @@ mod tests {
             "Use token ghp_abc1234567890",
             "Use token sk-abc1234567890",
             "Authorization: Bearer abc1234567890",
+            "Authorization: Bearer  abc1234567890",
+            "Authorization: Bearer -- abc1234567890",
             "Set api_key=abc1234567890 or password: abc1234567890",
         ] {
             let mut secret = candidate();
@@ -656,11 +663,18 @@ mod tests {
         req.scope = MemoryScope::new("", "project-a", "agent-a");
         assert_eq!(build_correction(&req), Err(CorrectionError::InvalidScope));
 
-        let req = correction(CorrectionAction::Correct, "Use ghp_secretvalue123456");
-        assert_eq!(
-            build_correction(&req),
-            Err(CorrectionError::RawSecretContent)
-        );
+        for secret_text in [
+            "Use ghp_secretvalue123456",
+            "Authorization: Bearer abc1234567890",
+            "Authorization: Bearer  abc1234567890",
+        ] {
+            let req = correction(CorrectionAction::Correct, secret_text);
+            assert_eq!(
+                build_correction(&req),
+                Err(CorrectionError::RawSecretContent),
+                "expected secret rejection for correction: {secret_text}"
+            );
+        }
 
         let req = correction(CorrectionAction::Correct, "Prefer task-specific summaries");
         assert!(build_correction(&req).is_ok());

@@ -521,6 +521,25 @@ fn route(
         if !evt.is_empty() {
             guard.memory_provenance.push(evt.clone());
         }
+        // The released CueMesh v0.19.0 memory-update handler only accepts
+        // `remember`, `forget`, and `topic`. A future authority advertising
+        // `features.memory_id_bound_mutations = true` additionally accepts
+        // `correct` and `retire`. Reject unsupported actions so acceptance
+        // tests detect a client sending an action the authority cannot apply.
+        let allowed_actions = if guard.memory_id_bound_mutations {
+            matches!(
+                action.as_str(),
+                "remember" | "forget" | "topic" | "correct" | "retire"
+            )
+        } else {
+            matches!(action.as_str(), "remember" | "forget" | "topic")
+        };
+        if !allowed_actions {
+            return (
+                400,
+                r#"{"error":"unsupported memory update action"}"#.into(),
+            );
+        }
         // Authority-side guards for provenance-scoped updates: reject stale
         // events, resurrecting retired memories, and cross-scope writes.
         let rejected = (scoped_write && guard.retired_memories.contains(&target))
@@ -1253,6 +1272,25 @@ fn id_bound_memory_mutations_fail_closed_on_released_v0190_authority() {
     assert_eq!(server.state.lock().unwrap().requests, requests_before + 3);
     assert!(server.state.lock().unwrap().memory_updates.is_empty());
     assert!(server.state.lock().unwrap().retired_memories.is_empty());
+
+    // A released-authority fixture that enforces its documented action set must
+    // reject `correct` if the client ever bypasses the capability preflight.
+    // This ensures the fixture itself detects unsupported correction actions.
+    let direct_body = r#"{"action":"correct","content":"Updated preference","supersedes":"mem-a1","source_event_id":"evt-direct-correct","captured_at":"2027-01-01T00:00:10Z","account_id":"acct-a","project_id":"release-watch","agent_id":"assistant-configured","sharing":"personal_cloud"}"#;
+    let request = format!(
+        "POST /api/v1/personal/{ASSISTANT_ID}/memory/update HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {VALID_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{direct_body}",
+        direct_body.len()
+    );
+    let mut stream = TcpStream::connect(server.base_url.trim_start_matches("http://"))
+        .expect("direct loopback connection");
+    stream.write_all(request.as_bytes()).expect("write request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read response");
+    assert!(
+        raw.starts_with("HTTP/1.1 400 "),
+        "released authority must reject `correct`: {raw}"
+    );
+    assert!(server.state.lock().unwrap().memory_updates.is_empty());
 
     // Even a future-compatible authority advertising the flag must never turn a
     // zero-receipt HTTP 200 into a reported successful mutation.
