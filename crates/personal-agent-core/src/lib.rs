@@ -45,6 +45,10 @@ pub mod readiness;
 #[cfg(feature = "voice")]
 pub mod voice;
 
+/// Surface-neutral final speech input provenance and explicit user corrections.
+#[cfg(feature = "voice")]
+pub mod voice_provenance;
+
 /// Surface-neutral provenance-aware memory recall, explanations, and
 /// user-driven correction requests forwarded to the upstream authority.
 #[cfg(feature = "memory")]
