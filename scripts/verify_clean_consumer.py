@@ -54,6 +54,27 @@ fn main() {
         r#"{"local_discovery":null,"runtimes":[]}"#,
     ).expect("declared runtime snapshot");
     assert_eq!(readiness.state, personal_agent_core::readiness::ReadinessState::UnsupportedSnapshot);
+    let catalog = personal_agent_core::readiness::project_model_catalog(
+        r#"{"agents":[{"agent":"agent-personal","default_model":"model-1","models":["model-1"],"efforts":["medium"],"tiers":["standard"]}]}"#,
+    ).expect("catalog snapshot");
+    let opts = personal_agent_core::readiness::project_agent_run_options(
+        "agent-personal",
+        r#"{"models":["model-1"],"efforts":["medium"],"tiers":["standard"]}"#,
+    ).expect("run options snapshot");
+    let sel = personal_agent_core::readiness::RuntimeSelection {
+        agent_id: "agent-personal".into(),
+        model: None,
+        effort: Some("MEDIUM".into()),
+        tier: Some("standard".into()),
+    }
+    .normalize(None, Some(&catalog), Some(&opts))
+    .expect("selection normalized");
+    assert_eq!(sel.model.as_deref(), Some("model-1"));
+    assert_eq!(sel.effort.as_deref(), Some("medium"));
+    let mut kv = personal_agent_core::kv_cache::KvCacheEngine::new();
+    let lane = kv.lane_or_create("consumer");
+    assert!(lane.should_emit_text_block("ui", "state-1"));
+    assert!(!lane.should_emit_text_block("ui", "state-1"));
     let goal = Goal {
         id: "goal-daily-brief".into(),
         scope: "calendar.read".into(),
@@ -145,7 +166,7 @@ def main() -> int:
                 "version = \"0.0.0\"\n"
                 "edition = \"2024\"\n\n"
                 "[dependencies]\n"
-                f"personal-agent-core = {{ path = \"{sdk.as_posix()}\", default-features = false, features = [\"http-adapter\", \"voice\"] }}\n",
+                f"personal-agent-core = {{ path = \"{sdk.as_posix()}\", default-features = false, features = [\"http-adapter\", \"voice\", \"kv-cache\"] }}\n",
                 encoding="utf-8",
             )
             (consumer / "src/main.rs").write_text(MAIN_RS, encoding="utf-8")

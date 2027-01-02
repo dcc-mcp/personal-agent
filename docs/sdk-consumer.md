@@ -27,7 +27,8 @@ SHA-256 manifest and `SOURCE_PROVENANCE.json`; its crate remains
 | `projection` | Upstream identity references and surface projection views |
 | `voice` | Surface-neutral ASR, audio and live-call contracts |
 | `memory` | Provenance-aware recall explanations and user correction/retirement/forget payload construction |
-| `readiness` | Provider-neutral first-run runtime/model readiness projection over read-only CueMesh `v0.20.0` `GET /api/v1/runtimes` snapshots |
+| `readiness` | Provider-neutral runtime readiness (`GET /api/v1/runtimes`), model catalog (`GET /api/v1/models/catalog`), agent run-options (`GET /api/v1/agents/{id}/run-options`), and strict upstream-only `RuntimeSelection` validation/normalization |
+| `kv-cache` | Zero-dependency 4-modality (text, image, audio, video) prompt/prefix KV-cache coordination, keyframe-priority hysteresis compaction, audio cursors, and bounded LRU tile deduplication |
 | `service` | Thin `UpstreamAuthority` service facade plus `cli` / `panel` disposable client adapters (`policy`, `projection`) |
 | `http-adapter` | Opt-in synchronous HTTP/1.1 authority adapter restricted to loopback endpoints (`service`, `memory`, `readiness`) |
 
@@ -74,6 +75,24 @@ to start its bounded local re-probe (`GET /api/v1/runtimes?refresh=true`) and
 still starts no session or prompt. Payloads without `local_discovery` fail closed
 as `UnsupportedSnapshot`, and synthetic fixtures are clearly separated from
 actual upstream readiness.
+
+`readiness::project_model_catalog`, `readiness::project_agent_run_options`,
+and `readiness::normalize_runtime_selection` project read-only model catalog
+and run-options snapshots and validate caller selections (`agent_id`, `model`,
+`effort`, `tier`) strictly against upstream CueMesh evidence with zero
+hardcoded vendor allow-lists. On `CueMeshHttpAuthority`, `model_catalog` and
+`agent_run_options` return `Ok(None)` gracefully on HTTP `404` when talking to
+older CueMesh releases while failing closed on authentication, transport, or
+schema errors.
+
+## 4-modality prompt/prefix KV-cache
+
+The opt-in `kv-cache` feature (`personal_agent_core::kv_cache`) provides
+provider-neutral, zero-dependency primitives for text prefix pinning and
+repeating context-block deduplication, image perceptual-hash deduplication and
+keyframe-priority hysteresis batch compaction, monotonic audio delta cursors
+with raw-clip deduplication, and bounded LRU filmstrip/video tile deduplication
+(`PrefixKvLane`, `KvCacheEngine`, `ContentLruCache`, `KvLaneConfig`).
 
 ## Provenance-aware memory recall and correction
 

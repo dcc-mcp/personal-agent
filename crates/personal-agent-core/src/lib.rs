@@ -35,8 +35,8 @@ mod http_wire;
 #[cfg(feature = "http-adapter")]
 pub mod http_adapter;
 
-/// Provider-neutral first-run runtime and model readiness projection over the
-/// read-only CueMesh `v0.20.0` `/api/v1/runtimes` contract.
+/// Provider-neutral first-run runtime readiness, model catalog, run-options,
+/// and runtime selection projections over read-only CueMesh endpoints.
 #[cfg(feature = "readiness")]
 pub mod readiness;
 
@@ -53,3 +53,8 @@ pub mod voice_provenance;
 /// user-driven correction requests forwarded to the upstream authority.
 #[cfg(feature = "memory")]
 pub mod memory;
+
+/// Provider-neutral 4-modality (text, image, audio, video) prompt/prefix
+/// KV-cache coordination and content deduplication primitives.
+#[cfg(feature = "kv-cache")]
+pub mod kv_cache;
