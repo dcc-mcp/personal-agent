@@ -160,3 +160,72 @@ fn released_cuemesh_020_two_client_sdk_contract() {
         "released fixture: synthetic task receipt shared, replay deduplicated, silent inbox unchanged"
     );
 }
+
+/// Requires separately seeded, disabled disposable schedules with a far-future
+/// cron, one DCC-bound and one explicitly unbound. Never dispatches a task.
+#[test]
+#[ignore = "requires separately seeded disposable released 0.20.0 authority"]
+fn released_cuemesh_020_schedule_enable_preserves_config() {
+    assert_eq!(
+        std::env::var("PERSONAL_AGENT_DISPOSABLE_AUTHORITY").as_deref(),
+        Ok("0.20.0")
+    );
+    let origin = std::env::var("PERSONAL_AGENT_FIXTURE_ORIGIN").expect("fixture origin");
+    let token = std::env::var("PERSONAL_AGENT_FIXTURE_TOKEN").expect("fixture token");
+    let make = |token: &str| {
+        CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+            &origin,
+            "sdk-compat-fixture",
+            token,
+        ))
+        .unwrap()
+    };
+    let a = make(&token);
+    let b = make(&token);
+    let initial = a.list_schedules().unwrap();
+    assert_eq!(initial.len(), 2);
+    for (id, target) in [("sdk-targeted", Some("blender")), ("sdk-unbound", None)] {
+        let before = initial
+            .iter()
+            .find(|row| row.id == id)
+            .expect("pre-seeded schedule");
+        assert!(!before.enabled);
+        assert_eq!(before.revision, Some(1));
+        let on = a
+            .set_schedule_enabled_checked(id, 1, true)
+            .expect("checked enable");
+        assert_eq!(on.target_dcc.as_deref(), target);
+        assert!(on.schedule.enabled);
+        assert_eq!(on.schedule.revision, Some(2));
+        assert_eq!(on.schedule.name, before.name);
+        assert_eq!(on.schedule.prompt, before.prompt);
+        assert_eq!(on.schedule.schedule_expr, before.schedule_expr);
+        assert_eq!(b.set_schedule_enabled_checked(id, 2, true).unwrap(), on);
+        let paused = b
+            .set_schedule_enabled_checked(id, 2, false)
+            .expect("checked pause");
+        assert_eq!(paused.target_dcc.as_deref(), target);
+        assert!(!paused.schedule.enabled);
+        assert_eq!(paused.schedule.revision, Some(3));
+        assert_eq!(paused.schedule.prompt, before.prompt);
+        assert!(matches!(
+            a.set_schedule_enabled_checked(id, 1, true),
+            Err(ServiceError::RevisionConflict {
+                expected: 1,
+                current: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            make("bad-fixture-token").set_schedule_enabled_checked(id, 3, true),
+            Err(ServiceError::Unauthorized { .. } | ServiceError::PermissionDenied { .. })
+        ));
+        assert_eq!(
+            a.list_schedules()
+                .unwrap()
+                .into_iter()
+                .find(|row| row.id == id),
+            Some(paused.schedule)
+        );
+    }
+}

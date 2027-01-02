@@ -137,6 +137,14 @@ pub struct ScheduleRecord {
     pub run_count: Option<u64>,
 }
 
+/// A confirmed enabled-state change on one exact schedule revision. The target
+/// is preserved verbatim, including an explicit absent target (`None`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduleEnableReceipt {
+    pub schedule: ScheduleRecord,
+    pub target_dcc: Option<String>,
+}
+
 /// Receipt returned by `POST /api/v1/personal/{agent_id}/schedules/{sched_id}/run`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScheduleRunReceipt {
@@ -686,11 +694,7 @@ impl CueMeshHttpAuthority {
     /// Preserves missing `revision` fields as `None` so older servers are
     /// never misrepresented as supporting conditional schedule revisions.
     pub fn list_schedules(&self) -> Result<Vec<ScheduleRecord>, ServiceError> {
-        let path = format!(
-            "/api/v1/personal/{}/schedules",
-            encode_path_segment(&self.agent_id)
-        );
-        let value = self.request_json("GET", &path, None, None, None)?;
+        let value = self.schedule_list_value()?;
         let items = value
             .get("schedules")
             .and_then(JsonValue::as_array)
@@ -721,35 +725,7 @@ impl CueMeshHttpAuthority {
         schedule: &ScheduleRequest,
         expected_revision: Option<u64>,
     ) -> Result<ScheduleRecord, ServiceError> {
-        require_non_empty("schedule.id", &schedule.id)?;
-        require_non_empty("schedule.name", &schedule.name)?;
-        require_non_empty("schedule.schedule_expr", &schedule.schedule_expr)?;
-        require_non_empty("schedule.prompt", &schedule.prompt)?;
-
-        if expected_revision.is_some() {
-            self.ensure_schedule_revision_support(&schedule.id)?;
-        }
-
-        let mut payload = BTreeMap::new();
-        payload.insert("id".into(), JsonValue::String(schedule.id.clone()));
-        payload.insert("name".into(), JsonValue::String(schedule.name.clone()));
-        payload.insert(
-            "schedule_expr".into(),
-            JsonValue::String(schedule.schedule_expr.clone()),
-        );
-        payload.insert("prompt".into(), JsonValue::String(schedule.prompt.clone()));
-        payload.insert("enabled".into(), JsonValue::Bool(schedule.enabled));
-        if let Some(expected) = expected_revision {
-            payload.insert("expected_revision".into(), JsonValue::UInt(expected));
-        }
-
-        let body = JsonValue::Object(payload).to_json_string();
-        let path = format!(
-            "/api/v1/personal/{}/schedules",
-            encode_path_segment(&self.agent_id)
-        );
-        let value =
-            self.request_schedule_json("POST", &path, Some(&body), None, expected_revision)?;
+        let value = self.submit_schedule_request(schedule, expected_revision, None)?;
         let record = find_schedule_record(&value, &schedule.id).ok_or_else(|| {
             if expected_revision.is_some() {
                 ServiceError::UnsupportedCapability {
@@ -780,6 +756,120 @@ impl CueMeshHttpAuthority {
             });
         }
         Ok(record)
+    }
+
+    /// Change only the enabled flag of an existing, revisioned schedule. Reads
+    /// its exact configuration, including an explicitly nullable DCC target,
+    /// then uses the same conditional save path as other schedule operations.
+    /// No-op changes retain the revision. Missing/mismatched receipts never
+    /// indicate success; `applied_id` means inspect before retrying.
+    pub fn set_schedule_enabled_checked(
+        &self,
+        schedule_id: &str,
+        expected_revision: u64,
+        enabled: bool,
+    ) -> Result<ScheduleEnableReceipt, ServiceError> {
+        require_non_empty("schedule.id", schedule_id)?;
+        let current = find_targeted_schedule(&self.schedule_list_value()?, schedule_id)
+            .ok_or_else(|| ServiceError::UnsupportedCapability {
+                capability: "schedule.enabled_revision_receipt",
+                reason:
+                    "authority omitted the requested schedule's complete revisioned configuration"
+                        .into(),
+                applied_id: None,
+            })?;
+        let revision = current
+            .schedule
+            .revision
+            .expect("targeted schedule has a revision");
+        if revision != expected_revision {
+            return Err(ServiceError::RevisionConflict {
+                expected: expected_revision,
+                current: revision,
+                reason: "schedule revision mismatch before enable-state change".into(),
+            });
+        }
+        let next_revision = revision
+            .checked_add(u64::from(current.schedule.enabled != enabled))
+            .ok_or_else(|| ServiceError::UnsupportedCapability {
+                capability: "schedule.enabled_revision_receipt",
+                reason: "schedule revision cannot advance".into(),
+                applied_id: None,
+            })?;
+        let request = ScheduleRequest {
+            id: current.schedule.id,
+            name: current.schedule.name,
+            schedule_expr: current.schedule.schedule_expr,
+            prompt: current.schedule.prompt,
+            enabled,
+        };
+        let target = current
+            .target_dcc
+            .clone()
+            .map_or(JsonValue::Null, JsonValue::String);
+        let value =
+            self.submit_schedule_request(&request, Some(expected_revision), Some(target))?;
+        let confirmed = find_targeted_schedule(&value, schedule_id).filter(|receipt| {
+            value.get("ok").and_then(JsonValue::as_bool) == Some(true)
+                && receipt.schedule.name == request.name
+                && receipt.schedule.schedule_expr == request.schedule_expr
+                && receipt.schedule.prompt == request.prompt
+                && receipt.schedule.enabled == enabled
+                && receipt.schedule.revision == Some(next_revision)
+                && receipt.target_dcc == current.target_dcc
+        });
+        confirmed.ok_or_else(|| ServiceError::UnsupportedCapability {
+            capability: "schedule.enabled_revision_receipt",
+            reason: "authority did not confirm the exact enabled state, revision and preserved configuration; inspect list_schedules before retrying".into(),
+            applied_id: Some(schedule_id.to_string()),
+        })
+    }
+
+    fn schedule_list_value(&self) -> Result<JsonValue, ServiceError> {
+        let path = format!(
+            "/api/v1/personal/{}/schedules",
+            encode_path_segment(&self.agent_id)
+        );
+        self.request_json("GET", &path, None, None, None)
+    }
+
+    fn submit_schedule_request(
+        &self,
+        schedule: &ScheduleRequest,
+        expected_revision: Option<u64>,
+        target_dcc: Option<JsonValue>,
+    ) -> Result<JsonValue, ServiceError> {
+        require_non_empty("schedule.id", &schedule.id)?;
+        require_non_empty("schedule.name", &schedule.name)?;
+        require_non_empty("schedule.schedule_expr", &schedule.schedule_expr)?;
+        require_non_empty("schedule.prompt", &schedule.prompt)?;
+
+        if expected_revision.is_some() {
+            self.ensure_schedule_revision_support(&schedule.id)?;
+        }
+
+        let mut payload = BTreeMap::new();
+        payload.insert("id".into(), JsonValue::String(schedule.id.clone()));
+        payload.insert("name".into(), JsonValue::String(schedule.name.clone()));
+        payload.insert(
+            "schedule_expr".into(),
+            JsonValue::String(schedule.schedule_expr.clone()),
+        );
+        payload.insert("prompt".into(), JsonValue::String(schedule.prompt.clone()));
+        payload.insert("enabled".into(), JsonValue::Bool(schedule.enabled));
+        if let Some(expected) = expected_revision {
+            payload.insert("expected_revision".into(), JsonValue::UInt(expected));
+        }
+
+        if let Some(target) = target_dcc {
+            payload.insert("target_dcc".into(), target);
+        }
+        let body = JsonValue::Object(payload).to_json_string();
+        let path = format!(
+            "/api/v1/personal/{}/schedules",
+            encode_path_segment(&self.agent_id)
+        );
+        self.request_schedule_json("POST", &path, Some(&body), None, expected_revision)
     }
 
     /// Manually trigger a schedule via
@@ -1746,6 +1836,29 @@ fn find_schedule_record(value: &JsonValue, sched_id: &str) -> Option<ScheduleRec
         .iter()
         .filter_map(parse_schedule_record)
         .find(|record| record.id == sched_id)
+}
+
+fn find_targeted_schedule(value: &JsonValue, id: &str) -> Option<ScheduleEnableReceipt> {
+    let items = value.get("schedules").and_then(JsonValue::as_array)?;
+    let item = items.iter().find(|item| item.get_str("id") == Some(id))?;
+    // Unlike the older display projection, a conditional edit requires exact
+    // fields from the wire, never missing-field defaults.
+    item.get_str("name")?;
+    item.get_str("schedule_expr")
+        .or_else(|| item.get_str("cron"))?;
+    item.get_str("prompt")?;
+    item.get("enabled")?.as_bool()?;
+    let target_dcc = match item.get("target_dcc")? {
+        JsonValue::Null => None,
+        JsonValue::String(value) => Some(value.clone()),
+        _ => return None,
+    };
+    let schedule = parse_schedule_record(item)?;
+    schedule.revision.filter(|revision| *revision > 0)?;
+    Some(ScheduleEnableReceipt {
+        schedule,
+        target_dcc,
+    })
 }
 
 fn status_to_phase(status: &str) -> TaskPhase {

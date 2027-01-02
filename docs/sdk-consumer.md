@@ -80,6 +80,19 @@ ID is translated to a keyword (see the version compatibility table). Keep the
 `#21` acceptance open until an upstream identity contract and a real disposable
 cross-client readback exist.
 
+## Checked schedule enable and pause
+
+`CueMeshHttpAuthority::set_schedule_enabled_checked(id, expected_revision,
+enabled)` reads the existing schedule configuration, including the explicit
+nullable `target_dcc`, and submits only an enabled-state change using the same
+revision-checked save endpoint. It confirms the returned ID, name, cron, prompt,
+target, enabled state and exact resulting revision (unchanged for a no-op).
+An unsupported or incomplete preflight sends no write. A mismatched successful
+HTTP receipt carries `applied_id`; inspect the authority before retrying. The
+SDK adds no schedule storage or executor. Consumers should use the same
+existing authorized CueMesh endpoint and must not route a durable pause through
+local call-stop or legacy reminder actions.
+
 ## Install from a candidate source artifact
 
 Pull-request and manual **SDK candidate** workflow runs stage a source
