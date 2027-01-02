@@ -152,6 +152,7 @@ def verify_profile(root: Path, sdk: Path, toolchain: Path, version: str,
         f"name = {json.dumps(name)}\n"
         'version = "0.0.0"\n'
         'edition = "2024"\n'
+        "[workspace]\n"
         "[dependencies]\n"
         f"personal-agent-core = {{ path = {json.dumps(sdk.as_posix())}, "
         f'version = "={version}", default-features = false, features = {json.dumps(features)} }}\n',
