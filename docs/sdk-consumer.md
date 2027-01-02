@@ -10,11 +10,13 @@ pass.
 | SDK version | CueMesh target | Contract status | Live authority acceptance |
 |---|---|---|---|
 | Current `main` (`0.1.0`, `publish = false`) | `0.19.0` (`CUEMESH_TARGET_VERSION`) | Feature-selective policy, projection, `UpstreamAuthority` service facade, and opt-in loopback HTTP adapter consuming `v0.19.0` schedule revision, stale-write guard, and notification policy contracts | Upstream CueMesh `v0.19.0` passed real HTTP verification (release commit `a6ddb7aa`, workflow `52960936658`). Repository loopback tests remain in-process protocol simulations; SDK-level live acceptance and release gates remain open before publishing. `retire`/`forget` wire compatibility with the released authority is unverified live: the `v0.19.0` memory-update handler accepts only `remember`, `forget`, and `topic` actions and treats `forget` content as a keyword rather than a record ID, so empty-content retirement and record-targeted forget require upstream contract alignment. |
+| Current source acceptance (unpublished) | `0.20.0` (released commit `992b48e0`) | Two SDK clients share schedule revision, stale-trigger refusal, invalid identity rejection, a completed synthetic ACP run, same task/run receipt on idempotent replay and silent successful outcome. Declared-runtime `local_discovery: null` is correctly `UnsupportedSnapshot`. | Windows released archive SHA-256 `298426d8763201bf41a11539e1cc1e9a010d7b32796ede7cf6d07391a6c8f7c1`; opt-in live test passed in a disposable Git workspace. Does not establish full first-run local discovery, memory mutation, historical notification or restart acceptance. |
 | Legacy or undeclared servers | `0.18.0` (or undeclared) | Unconditional reads/writes/runs remain available where supported. Conditional `expected_revision` writes perform a read-only preflight first: legacy `0.18.0`, `features.schedule_expected_revision = false`, and undeclared servers with no numeric schedule `revision` evidence (empty list or missing `revision`) fail closed with `ServiceError::UnsupportedCapability` (`applied_id: None`) without sending a `POST`. Undeclared servers whose existing schedule records expose numeric `revision` values pass preflight, send the conditional `POST`, and may return `ServiceError::RevisionConflict` instead of `UnsupportedCapability`. | Not supported for conditional schedule revision or stale-write protection unless runtime capability or numeric `revision` fallback evidence is present. |
 
 No crates.io version of `personal-agent-core` is published yet. The candidate
-source artifact is distributed as a tagged source checkout with a SHA-256
-manifest; it is explicitly marked `publish = false` in its package manifest.
+source artifact is a versioned archive of one immutable Git tree with a
+SHA-256 manifest and `SOURCE_PROVENANCE.json`; its crate remains
+`publish = false`. A workflow artifact is not a Git tag, release or registry publication.
 
 ## Features
 
@@ -23,10 +25,11 @@ manifest; it is explicitly marked `publish = false` in its package manifest.
 | default (none) | `CUEMESH_TARGET_VERSION` metadata only |
 | `policy` | Quiet-by-default product decision and revisioned trigger evaluation |
 | `projection` | Upstream identity references and surface projection views |
+| `voice` | Surface-neutral ASR, audio and live-call contracts |
 | `memory` | Provenance-aware recall explanations and user correction/retirement/forget payload construction |
 | `readiness` | Provider-neutral first-run runtime/model readiness projection over read-only CueMesh `v0.20.0` `GET /api/v1/runtimes` snapshots |
 | `service` | Thin `UpstreamAuthority` service facade plus `cli` / `panel` disposable client adapters (`policy`, `projection`) |
-| `http-adapter` | Opt-in synchronous HTTP/1.1 authority adapter restricted to loopback endpoints (`service`, `memory`) |
+| `http-adapter` | Opt-in synchronous HTTP/1.1 authority adapter restricted to loopback endpoints (`service`, `memory`, `readiness`) |
 
 No feature starts a daemon, scheduler, task executor, or CLI program. Execution
 and permission authority remain exclusively in CueMesh.
@@ -79,29 +82,28 @@ cross-client readback exist.
 
 ## Install from a candidate source artifact
 
-Candidate releases stay in **draft** status while unpublished. Authorized
-consumers with repository access can download the tarball and `SHA256SUMS.txt`
-without publishing the release:
+Pull-request and manual **SDK candidate** workflow runs stage a source
+archive using the version in the reviewed workspace and a unique run label,
+then verify an independent clean consumer before uploading an Actions
+artifact. Nothing is uploaded to a release or crates.io by this job.
+Download the artifact from the exact successful workflow run:
 
 ```sh
-gh release download v0.1.0-candidate.1 \
+gh run download RUN_ID \
   --repo dcc-mcp/personal-agent \
-  --pattern "personal-agent-core-*.tar.gz" \
-  --pattern "SHA256SUMS.txt"
+  --name personal-agent-source-candidate-RUN_ID
+sha256sum -c SHA256SUMS.txt
+tar -xzf personal-agent-core-0.1.0-candidate.RUN_ID.tar.gz
 ```
 
-External consumers without repository write access should request those two
-files from a maintainer through an authorized channel rather than publishing the
-draft early. Verify the digest before extracting, then depend on the unpacked
-path from a clean Rust workspace:
-
-```sh
-sha256sum -c SHA256SUMS.txt && tar -xzf personal-agent-core-0.1.0-candidate.1.tar.gz
-```
+Read `SOURCE_PROVENANCE.json` in the archive and compare its `source_commit`
+against the reviewed commit. The label is not a release tag; registry
+publishing remains disabled. The separate candidate-tag workflow may attach
+artifacts to an approved draft release without publishing it.
 
 ```toml
 [dependencies]
-personal-agent-core = { path = "personal-agent-core-0.1.0-candidate.1/crates/personal-agent-core", features = ["http-adapter"] }
+personal-agent-core = { path = "personal-agent-core-0.1.0-candidate.RUN_ID/crates/personal-agent-core", default-features = false, features = ["http-adapter", "voice"] }
 ```
 
 For a registry dependency, replace this entry with the approved immutable
@@ -150,3 +152,30 @@ explicitly configured loopback authority with a valid bearer token. A real
 integration must use the released upstream contract and pass the live
 authority, revision, restart and notification acceptance before being called
 production-ready.
+
+## Released authority acceptance (opt-in)
+
+The default Cargo matrix is offline; it does not start an authority or
+contact any account. The ignored `released_cuemesh_020_two_client_sdk_contract`
+test is only for a separately started, disposable **released v0.20.0**
+service. Verify the official Windows archive digest from the compatibility
+table, extract without installing it, and use a fresh home, manifest directory,
+database, and loopback port. Configure only an agent named
+`sdk-compat-fixture` with a zero-network synthetic ACP runtime (the existing
+Desktop [ACP test fixture](https://github.com/dcc-mcp/dcc-mcp-desktop/blob/63eaefa6e5a4f7d3f6f5552e5a19dab0815e4852/scripts/tests/fixtures/desktop-e2e-acp-fixture.mjs)
+is sufficient). Bind its working directory to a fresh Git checkout containing
+only a synthetic commit; this preserves normal upstream workspace admission.
+Do not inherit provider credentials or use a personal session.
+
+Set `PERSONAL_AGENT_DISPOSABLE_AUTHORITY=0.20.0`,
+`PERSONAL_AGENT_FIXTURE_ORIGIN` to the isolated loopback origin, and
+`PERSONAL_AGENT_FIXTURE_TOKEN` to the disposable test token, then run:
+
+```sh
+cargo test -p personal-agent-core --features http-adapter --locked \
+  --test released_cuemesh_020 -- --ignored --nocapture
+```
+
+The test requires an empty schedule store and mutates only the disposable
+fixture. Stop that service after the test. This does not replace product,
+account, restart, or release gates.

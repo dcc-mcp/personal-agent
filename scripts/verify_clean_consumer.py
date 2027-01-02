@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import re
 import shutil
 import subprocess
@@ -20,7 +21,7 @@ use personal_agent_core::http_adapter::{CueMeshHttpAuthority, HttpAdapterConfig,
 use personal_agent_core::policy::{Decision, Goal, RevisionedGoal, RevisionedTrigger, Trigger, evaluate, evaluate_revisioned};
 use personal_agent_core::projection::{TaskPhase, UpstreamReferences};
 use personal_agent_core::service::{PersonalAgentService, UpstreamAuthority};
-use personal_agent_core::CUEMESH_TARGET_VERSION;
+use personal_agent_core::{CUEMESH_READINESS_TARGET_VERSION, CUEMESH_TARGET_VERSION};
 
 struct FailClosedAuthority;
 
@@ -47,6 +48,12 @@ impl UpstreamAuthority for FailClosedAuthority {
 
 fn main() {
     assert_eq!(CUEMESH_TARGET_VERSION, "0.19.0");
+    assert_eq!(CUEMESH_READINESS_TARGET_VERSION, "0.20.0");
+    assert_eq!(personal_agent_core::voice::normalize_asr_transcript("cue mesh"), "CueMesh");
+    let readiness = personal_agent_core::readiness::project_first_run_readiness(
+        r#"{"local_discovery":null,"runtimes":[]}"#,
+    ).expect("declared runtime snapshot");
+    assert_eq!(readiness.state, personal_agent_core::readiness::ReadinessState::UnsupportedSnapshot);
     let goal = Goal {
         id: "goal-daily-brief".into(),
         scope: "calendar.read".into(),
@@ -90,6 +97,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifact", required=True)
     parser.add_argument("--checksums", required=True)
+    parser.add_argument("--source-commit", required=True)
     args = parser.parse_args()
 
     archive = Path(args.artifact)
@@ -115,6 +123,17 @@ def main() -> int:
         if not match:
             raise SystemExit(f"unexpected archive root: {root}")
         version = match.group(1)
+        provenance_file = tar.extractfile(f"{root}/SOURCE_PROVENANCE.json")
+        if provenance_file is None:
+            raise SystemExit("missing source provenance")
+        provenance = json.load(provenance_file)
+        if (
+            provenance.get("source_commit") != args.source_commit
+            or provenance.get("sdk_version") != version
+            or provenance.get("candidate") != "v" + root.removeprefix("personal-agent-core-")
+            or provenance.get("published") is not False
+        ):
+            raise SystemExit("source provenance does not match the requested unpublished candidate")
         with tempfile.TemporaryDirectory(prefix="pa-consumer-") as tmp:
             tar.extractall(tmp, filter="data")
             sdk = Path(tmp) / root / "crates/personal-agent-core"
@@ -126,7 +145,7 @@ def main() -> int:
                 "version = \"0.0.0\"\n"
                 "edition = \"2024\"\n\n"
                 "[dependencies]\n"
-                f"personal-agent-core = {{ path = \"{sdk.as_posix()}\", features = [\"http-adapter\"] }}\n",
+                f"personal-agent-core = {{ path = \"{sdk.as_posix()}\", default-features = false, features = [\"http-adapter\", \"voice\"] }}\n",
                 encoding="utf-8",
             )
             (consumer / "src/main.rs").write_text(MAIN_RS, encoding="utf-8")

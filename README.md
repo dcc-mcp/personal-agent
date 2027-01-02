@@ -27,6 +27,8 @@ values pass preflight and may return `ServiceError::RevisionConflict`).
   - `policy`: quiet-by-default product decisions, revisioned goals and
     release-watch evidence evaluation;
   - `projection`: upstream identity references and surface views;
+  - `voice`: surface-neutral speech/text conditioning and live-call contracts;
+  - `memory`: provenance-aware recall and correction contracts;
   - `service`: thin `UpstreamAuthority` facade with two disposable client
     adapters (`cli`, `panel`);
   - `readiness`: provider-neutral first-run runtime and model readiness
@@ -44,15 +46,21 @@ values pass preflight and may return `ServiceError::RevisionConflict`).
     `first_run_readiness(refresh)` projecting the `v0.20.0` discovery snapshot.
 - Deterministic CI on Ubuntu and Windows plus local `vx just check` covering
   each feature combination and the full workspace.
-- Versioned source distribution (`0.1.0-candidate.1`) with SHA-256 provenance
-  and an independent clean-consumer link/call verification. `publish = false`
+- Versioned **unpublished** source candidate artifacts from pull requests or
+  manual workflow runs. The archive records the exact Git commit and SHA-256
+  provenance, and an independent consumer links the selected features. `publish = false`
   remains set until SDK-level live acceptance and release gates pass.
 
 ## What is not verified in this repository
 
-- No official released CueMesh binary is launched by this repository's local
-  tests. The loopback suites use in-process **protocol-simulation servers**,
-  so they are regression coverage rather than production acceptance evidence.
+- The default local suites use in-process protocol-simulation servers, not a
+  released authority. An opt-in SDK test against a checksum-verified released
+  CueMesh `v0.20.0` with a synthetic ACP runtime has verified two-client
+  schedule revision, stale-trigger refusal, invalid identity denial, and
+  successful deduplicated silent task receipt. It does not qualify all
+  `0.20.0` contracts; declared-runtime readiness remains unsupported when
+  upstream returns `local_discovery: null`, and restart/historical notification
+  and native product integration acceptance remain separate.
 - Live SDK-level acceptance and consumer verification for `#11` remain the gate
   before removing `publish = false` and shipping the first crate release.
 - No crate has been published to crates.io and no first release has shipped.
