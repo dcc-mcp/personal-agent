@@ -34,6 +34,31 @@ SHA-256 manifest and `SOURCE_PROVENANCE.json`; its crate remains
 No feature starts a daemon, scheduler, task executor, or CLI program. Execution
 and permission authority remain exclusively in CueMesh.
 
+## Final voice input provenance (local typed contract)
+
+The opt-in `voice_provenance` module defines a `FinalSpeechSegment` for a
+caller-owned utterance ID and actual modality/source. Capture provider-original
+final text before applying a glossary. Provider, model, requested/detected
+language and confidence remain optional facts; the SDK does not infer them.
+Interim recognition and duplicate final utterances within one composed draft
+are refused. `UserInputPart` separates typed text from recognized speech, and
+`effective_turn_text` joins exact user-approved parts including explicit
+separators. Only call `apply_user_edit` after an explicit user edit or confirmed
+suggestion. Names, commands, numbers, paths and spelling are never silently
+rewritten by this API.
+
+Choose `OriginalRetention::DoNotRetain` unless retaining original ASR text is
+permitted by the existing conversation policy. `forget_original` removes the
+optional original text from this projection, not the independently governed
+user message. These types neither capture audio nor persist or transmit
+transcripts. They deliberately do not implement `Debug` for text-bearing values.
+Do not place original transcript text in runtime prompt metadata or diagnostic
+logs. The upstream turn identity, authenticated scope, data-only projection,
+retention/deletion and restart readback must be verified before adding a wire
+adapter. A queued draft must retain only its own captured provenance and
+revision, never borrow the active composer when replayed after a thread switch.
+No provider, glossary model or cross-device integration is claimed.
+
 ## First-run readiness projection
 
 `readiness::project_first_run_readiness` consumes a `GET /api/v1/runtimes`
