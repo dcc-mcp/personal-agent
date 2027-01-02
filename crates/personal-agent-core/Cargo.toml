@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 description = "Feature-selective personal assistant policy, projection, and CueMesh authority contracts"
 publish = false
+readme = "README.md"
+include = ["Cargo.toml", "README.md", "LICENSE", "src/**", "tests/**"]
 keywords = ["personal-agent", "cuemesh", "sdk"]
 categories = ["api-bindings"]
 

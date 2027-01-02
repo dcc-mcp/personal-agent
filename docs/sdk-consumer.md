@@ -138,6 +138,37 @@ SDK adds no schedule storage or executor. Consumers should use the same
 existing authorized CueMesh endpoint and must not route a durable pause through
 local call-stop or legacy reminder actions.
 
+## Native Cargo package candidate
+
+The same unpublished candidate workflow verifies a native
+`personal-agent-core-<version>.crate` built from the checksum-verified source
+archive by `cargo package --locked --offline`. The package must include its MIT
+license and crate README, match the source version and feature graph, and be
+library-only with `publish = false`. The crate-local `LICENSE` must be identical
+to the repository license. No registry call or new release tag is made.
+
+The existing Ubuntu artifact retains its name; the Windows artifact has the
+`-windows` suffix. Each includes the `.crate`, `PACKAGE_SHA256SUMS.txt`, and
+`PACKAGE_PROVENANCE.json`, linking the package digest to the same original
+source archive SHA-256 and Git commit. Verify both digests and the requested
+version before extracting the `.crate`; consume the extracted directory by an
+exact path/version dependency (`version = "=0.1.0"` for the current candidate).
+
+Independent clean consumers compile and run with separate offline Cargo locks:
+
+- Desktop native voice bridge profile: `voice` only.
+- SkyDive Personal Agent profile: `voice` + `http-adapter` (including read-only
+  readiness/model projections and goal policy).
+- Combined optional-feature regression: `voice` + `http-adapter` + `kv-cache`,
+  both from the source archive and native Cargo package.
+
+These profiles prove the crate links and exposes the expected API without a
+new process, not that the actual product dependency graphs, CueMesh host
+versions, signed product runtime, real readiness, or durable task resumption
+have passed. SkyDive and Desktop each must pin the immutable accepted candidate,
+verify their complete locks/sources and exercise their existing authenticated
+CueMesh integration separately before making a registry or product release.
+
 ## Install from a candidate source artifact
 
 Pull-request and manual **SDK candidate** workflow runs stage a source

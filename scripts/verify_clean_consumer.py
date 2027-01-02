@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import tomllib
 import re
 import shutil
 import subprocess
@@ -71,10 +73,6 @@ fn main() {
     .expect("selection normalized");
     assert_eq!(sel.model.as_deref(), Some("model-1"));
     assert_eq!(sel.effort.as_deref(), Some("medium"));
-    let mut kv = personal_agent_core::kv_cache::KvCacheEngine::new();
-    let lane = kv.lane_or_create("consumer");
-    assert!(lane.should_emit_text_block("ui", "state-1"));
-    assert!(!lane.should_emit_text_block("ui", "state-1"));
     let goal = Goal {
         id: "goal-daily-brief".into(),
         scope: "calendar.read".into(),
@@ -114,11 +112,125 @@ fn main() {
 '''
 
 
+DESKTOP_VOICE_RS = r"""
+use personal_agent_core::voice::VoiceAudioConditioner;
+use personal_agent_core::voice_provenance::{FinalSpeechSegment, OriginalRetention,
+    RecognitionStage, SpeechRecognition, SpeechSource, VoiceModality};
+
+fn main() {
+    let _conditioner = VoiceAudioConditioner::default();
+    let recognition = SpeechRecognition {
+        utterance_id: "fixture-utterance".into(), modality: VoiceModality::Dictation,
+        source: SpeechSource::LocalVoice, provider: None, model: None,
+        requested_language: None, detected_language: None, confidence: None,
+        stage: RecognitionStage::Final,
+    };
+    let mut speech = FinalSpeechSegment::capture(recognition, "Cue Mesh".into(), OriginalRetention::Retain)
+        .expect("provider final");
+    speech.apply_user_edit("CueMesh".into());
+    assert_eq!(speech.original_text(), Some("Cue Mesh"));
+    assert_eq!(speech.effective_text(), "CueMesh");
+    println!("desktop voice-only SDK profile verified");
+}
+"""
+
+# Preserve the previous independent combined optional KV-cache smoke check.
+COMBINED_RS = MAIN_RS.replace('    let goal = Goal {', r"""
+    let mut kv = personal_agent_core::kv_cache::KvCacheEngine::new();
+    let lane = kv.lane_or_create("consumer");
+    assert!(lane.should_emit_text_block("ui", "state-1"));
+    assert!(!lane.should_emit_text_block("ui", "state-1"));
+    let goal = Goal {""")
+
+
+def verify_profile(root: Path, sdk: Path, toolchain: Path, version: str,
+                   name: str, features: list[str], source: str) -> None:
+    consumer = root / name
+    (consumer / "src").mkdir(parents=True)
+    (consumer / "Cargo.toml").write_text(
+        "[package]\n"
+        f"name = {json.dumps(name)}\n"
+        'version = "0.0.0"\n'
+        'edition = "2024"\n'
+        "[workspace]\n"
+        "[dependencies]\n"
+        f"personal-agent-core = {{ path = {json.dumps(sdk.as_posix())}, "
+        f'version = "={version}", default-features = false, features = {json.dumps(features)} }}\n',
+        encoding="utf-8",
+    )
+    (consumer / "src/main.rs").write_text(source, encoding="utf-8")
+    shutil.copyfile(toolchain, consumer / "rust-toolchain.toml")
+    # Independent locks and build dirs cannot borrow the other profile's feature set.
+    env = {**os.environ, "CARGO_TARGET_DIR": str(consumer / "target")}
+    subprocess.check_call(["cargo", "generate-lockfile", "--offline"], cwd=consumer, env=env)
+    lock = tomllib.loads((consumer / "Cargo.lock").read_text(encoding="utf-8"))
+    packages = {item["name"]: item["version"] for item in lock["package"]}
+    if packages != {name: "0.0.0", "personal-agent-core": version}:
+        raise SystemExit(f"unexpected locked dependency graph for {name}")
+    subprocess.check_call(["cargo", "run", "--locked", "--offline"], cwd=consumer, env=env)
+    print(f"{name}: SDK {version}, exact lock and features {features} verified")
+
+
+def verify_native_package(root: Path, source: Path, version: str,
+                          provenance: dict, source_digest: str, output: Path | None) -> None:
+    sdk = source / "crates/personal-agent-core"
+    if (sdk / "LICENSE").read_bytes() != (source / "LICENSE").read_bytes():
+        raise SystemExit("crate MIT license differs from repository license")
+    toolchain = source / "rust-toolchain.toml"
+    if not toolchain.is_file():
+        raise SystemExit("missing pinned toolchain in candidate source")
+    verify_profile(root, sdk, toolchain, version, "source-sdk-consumer", ["voice", "http-adapter", "kv-cache"], COMBINED_RS)
+    target = root / "package-target"
+    env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
+    subprocess.check_call([
+        "cargo", "package", "-p", "personal-agent-core", "--locked", "--offline", "--no-verify"
+    ], cwd=source, env=env)
+    filename = f"personal-agent-core-{version}.crate"
+    package = target / "package" / filename
+    unpack = root / "native"
+    with tarfile.open(package, "r:gz") as tar:
+        tar.extractall(unpack, filter="data")
+    native_sdk = unpack / filename.removesuffix(".crate")
+    manifest = tomllib.loads((native_sdk / "Cargo.toml").read_text(encoding="utf-8"))
+    metadata = manifest["package"]
+    if (metadata["name"] != "personal-agent-core" or metadata["version"] != version
+            or metadata.get("publish") is not False or metadata.get("license") != "MIT"
+            or metadata.get("readme") != "README.md"
+            or metadata.get("metadata", {}).get("personal_agent_sdk") != provenance["metadata"]
+            or manifest.get("bin") or "lib" not in manifest
+            or manifest.get("dependencies") or manifest["features"].get("default") != []
+            or manifest["features"] != tomllib.loads((sdk / "Cargo.toml").read_text(encoding="utf-8"))["features"]):
+        raise SystemExit("native crate manifest does not match the unpublished library contract")
+    if ((native_sdk / "LICENSE").read_bytes() != (source / "LICENSE").read_bytes()
+            or (native_sdk / "README.md").read_bytes() != (sdk / "README.md").read_bytes()):
+        raise SystemExit("native crate license/readme does not match candidate source")
+    lock = tomllib.loads((native_sdk / "Cargo.lock").read_text(encoding="utf-8"))
+    if [(item["name"], item["version"]) for item in lock["package"]] != [("personal-agent-core", version)]:
+        raise SystemExit("native crate lock does not match the dependency-free SDK")
+    verify_profile(root, native_sdk, toolchain, version, "desktop-voice-consumer", ["voice"], DESKTOP_VOICE_RS)
+    verify_profile(root, native_sdk, toolchain, version, "skydive-personal-consumer", ["voice", "http-adapter"], MAIN_RS)
+    verify_profile(root, native_sdk, toolchain, version, "combined-sdk-consumer", ["voice", "http-adapter", "kv-cache"], COMBINED_RS)
+    if output is not None:
+        output.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(package, output / filename)
+        digest = hashlib.sha256(package.read_bytes()).hexdigest()
+        (output / "PACKAGE_SHA256SUMS.txt").write_text(f"{digest}  {filename}\n", encoding="utf-8")
+        native_provenance = {
+            "candidate": provenance["candidate"], "sdk_version": version,
+            "source_commit": provenance["source_commit"], "source_archive_sha256": source_digest,
+            "package_sha256": digest, "published": False,
+        }
+        (output / "PACKAGE_PROVENANCE.json").write_text(
+            json.dumps(native_provenance, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+        )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--artifact", required=True)
     parser.add_argument("--checksums", required=True)
     parser.add_argument("--source-commit", required=True)
+    parser.add_argument("--package-output", type=Path, help="stage verified unpublished native crate and checksums")
     args = parser.parse_args()
 
     archive = Path(args.artifact)
@@ -157,25 +269,7 @@ def main() -> int:
             raise SystemExit("source provenance does not match the requested unpublished candidate")
         with tempfile.TemporaryDirectory(prefix="pa-consumer-") as tmp:
             tar.extractall(tmp, filter="data")
-            sdk = Path(tmp) / root / "crates/personal-agent-core"
-            consumer = Path(tmp) / "consumer"
-            (consumer / "src").mkdir(parents=True)
-            (consumer / "Cargo.toml").write_text(
-                "[package]\n"
-                "name = \"clean-consumer\"\n"
-                "version = \"0.0.0\"\n"
-                "edition = \"2024\"\n\n"
-                "[dependencies]\n"
-                f"personal-agent-core = {{ path = \"{sdk.as_posix()}\", default-features = false, features = [\"http-adapter\", \"voice\", \"kv-cache\"] }}\n",
-                encoding="utf-8",
-            )
-            (consumer / "src/main.rs").write_text(MAIN_RS, encoding="utf-8")
-            toolchain = Path(tmp) / root / "rust-toolchain.toml"
-            if not toolchain.is_file():
-                raise SystemExit(f"missing pinned rust-toolchain.toml in staged archive: {toolchain}")
-            shutil.copyfile(toolchain, consumer / "rust-toolchain.toml")
-            subprocess.check_call(["cargo", "run", "--offline"], cwd=consumer)
-            print(f"clean consumer verified for {version}")
+            verify_native_package(Path(tmp), Path(tmp) / root, version, provenance, digest, args.package_output)
     return 0
 
 
