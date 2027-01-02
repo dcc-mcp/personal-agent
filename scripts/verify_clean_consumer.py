@@ -168,7 +168,7 @@ def verify_profile(root: Path, sdk: Path, toolchain: Path, version: str,
     if packages != {name: "0.0.0", "personal-agent-core": version}:
         raise SystemExit(f"unexpected locked dependency graph for {name}")
     subprocess.check_call(["cargo", "run", "--locked", "--offline"], cwd=consumer, env=env)
-    print(f"{name}: native crate {version}, exact lock and features {features} verified")
+    print(f"{name}: SDK {version}, exact lock and features {features} verified")
 
 
 def verify_native_package(root: Path, source: Path, version: str,
