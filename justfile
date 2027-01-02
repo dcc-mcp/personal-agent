@@ -16,6 +16,7 @@ check:
     vx cargo test -p personal-agent-core --no-default-features --features projection --locked
     vx cargo test -p personal-agent-core --no-default-features --features voice --locked
     vx cargo test -p personal-agent-core --no-default-features --features memory --locked
+    vx cargo test -p personal-agent-core --no-default-features --features readiness --locked
     vx cargo test -p personal-agent-core --no-default-features --features service --locked
     vx cargo test -p personal-agent-core --no-default-features --features http-adapter --locked
     vx cargo test --workspace --all-features --locked

@@ -55,7 +55,7 @@ def main() -> int:
         "cargo", "clippy", "--workspace", "--all-targets", "--all-features",
         "--locked", "--", "-D", "warnings",
     ])
-    for features in ("", "policy", "projection", "service", "http-adapter"):
+    for features in ("", "policy", "projection", "voice", "memory", "readiness", "service", "http-adapter"):
         cmd = ["cargo", "test", "-p", "personal-agent-core", "--no-default-features", "--locked"]
         if features:
             cmd.extend(["--features", features])
