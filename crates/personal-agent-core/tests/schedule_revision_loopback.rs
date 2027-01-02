@@ -1049,8 +1049,13 @@ fn enable_toggle_preserves_target_exact_config_and_revision_across_two_consumers
         assert_eq!(enabled.schedule.name, initial.name);
         assert_eq!(enabled.schedule.schedule_expr, initial.schedule_expr);
         assert!(enabled.schedule.enabled);
+        let writes_before_no_op = srv.state.lock().unwrap().conditional_post_count;
         let no_op = b.set_schedule_enabled_checked(id, 2, true).unwrap();
         assert_eq!(no_op, enabled);
+        assert_eq!(
+            srv.state.lock().unwrap().conditional_post_count,
+            writes_before_no_op
+        );
         let paused = b.set_schedule_enabled_checked(id, 2, false).unwrap();
         assert!(!paused.schedule.enabled);
         assert_eq!(paused.schedule.revision, Some(3));
@@ -1072,6 +1077,22 @@ fn enable_toggle_preserves_target_exact_config_and_revision_across_two_consumers
             make("wrong-token").set_schedule_enabled_checked(id, 3, true),
             Err(ServiceError::Unauthorized { .. })
         ));
+        assert!(matches!(
+            make("wrong-token").set_schedule_enabled_checked(id, 3, false),
+            Err(ServiceError::Unauthorized { .. })
+        ));
+        assert!(matches!(
+            a.set_schedule_enabled_checked(id, 2, false),
+            Err(ServiceError::RevisionConflict {
+                expected: 2,
+                current: 3,
+                ..
+            })
+        ));
+        assert_eq!(
+            b.set_schedule_enabled_checked(id, 3, false).unwrap(),
+            paused
+        );
         assert_eq!(srv.state.lock().unwrap().conditional_post_count, writes);
     }
 }
@@ -1095,6 +1116,13 @@ fn enable_toggle_refuses_unknown_capability_and_malformed_snapshot_without_write
     auth.save_schedule_checked(&initial, None).unwrap();
     assert!(matches!(
         auth.set_schedule_enabled_checked("bound", 1, true),
+        Err(ServiceError::UnsupportedCapability {
+            applied_id: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        auth.set_schedule_enabled_checked("bound", 1, false),
         Err(ServiceError::UnsupportedCapability {
             applied_id: None,
             ..

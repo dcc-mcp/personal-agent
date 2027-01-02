@@ -761,7 +761,8 @@ impl CueMeshHttpAuthority {
     /// Change only the enabled flag of an existing, revisioned schedule. Reads
     /// its exact configuration, including an explicitly nullable DCC target,
     /// then uses the same conditional save path as other schedule operations.
-    /// No-op changes retain the revision. Missing/mismatched receipts never
+    /// A validated no-op returns the observed revision without sending a POST.
+    /// Missing/mismatched receipts never
     /// indicate success; `applied_id` means inspect before retrying.
     pub fn set_schedule_enabled_checked(
         &self,
@@ -789,13 +790,18 @@ impl CueMeshHttpAuthority {
                 reason: "schedule revision mismatch before enable-state change".into(),
             });
         }
-        let next_revision = revision
-            .checked_add(u64::from(current.schedule.enabled != enabled))
-            .ok_or_else(|| ServiceError::UnsupportedCapability {
-                capability: "schedule.enabled_revision_receipt",
-                reason: "schedule revision cannot advance".into(),
-                applied_id: None,
-            })?;
+        if current.schedule.enabled == enabled {
+            self.ensure_schedule_revision_support(schedule_id)?;
+            return Ok(current);
+        }
+        let next_revision =
+            revision
+                .checked_add(1)
+                .ok_or_else(|| ServiceError::UnsupportedCapability {
+                    capability: "schedule.enabled_revision_receipt",
+                    reason: "schedule revision cannot advance".into(),
+                    applied_id: None,
+                })?;
         let request = ScheduleRequest {
             id: current.schedule.id,
             name: current.schedule.name,
