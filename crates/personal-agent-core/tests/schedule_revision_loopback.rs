@@ -28,6 +28,7 @@ struct SimSchedule {
     name: String,
     schedule_expr: String,
     prompt: String,
+    target_dcc: Option<String>,
     enabled: bool,
     revision: u64,
     last_run_id: Option<String>,
@@ -47,6 +48,8 @@ struct SimState {
     legacy_mode: bool,
     advertise_schedule_revision: Option<bool>,
     omit_revision_in_post_response: bool,
+    override_list_response: Option<String>,
+    override_post_response: Option<String>,
     schedules: BTreeMap<String, SimSchedule>,
     runs: BTreeMap<String, SimRun>,
     by_idempotency: BTreeMap<String, String>,
@@ -77,6 +80,8 @@ impl SimServer {
             legacy_mode,
             advertise_schedule_revision,
             omit_revision_in_post_response: false,
+            override_list_response: None,
+            override_post_response: None,
             schedules: BTreeMap::new(),
             runs: BTreeMap::new(),
             by_idempotency: BTreeMap::new(),
@@ -198,7 +203,10 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
     }
 
     if method == "GET" && target == schedules_path {
-        let json = schedules_json(&st, st.legacy_mode);
+        let json = st
+            .override_list_response
+            .clone()
+            .unwrap_or_else(|| schedules_json(&st, st.legacy_mode));
         write_response(stream, 200, &json);
         return;
     }
@@ -208,6 +216,7 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
         let name = extract_json_string(&body_str, "name").unwrap_or_default();
         let schedule_expr = extract_json_string(&body_str, "schedule_expr").unwrap_or_default();
         let prompt = extract_json_string(&body_str, "prompt").unwrap_or_default();
+        let target_dcc = extract_json_string(&body_str, "target_dcc");
         let enabled = extract_json_bool(&body_str, "enabled").unwrap_or(false);
         let expected_rev = extract_json_u64(&body_str, "expected_revision");
         if expected_rev.is_some() {
@@ -241,10 +250,12 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
             let changed = existing.name != name
                 || existing.schedule_expr != schedule_expr
                 || existing.prompt != prompt
+                || existing.target_dcc != target_dcc
                 || existing.enabled != enabled;
             existing.name = name;
             existing.schedule_expr = schedule_expr;
             existing.prompt = prompt;
+            existing.target_dcc = target_dcc;
             existing.enabled = enabled;
             if changed {
                 existing.revision = existing.revision.saturating_add(1);
@@ -257,6 +268,7 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
                     name,
                     schedule_expr,
                     prompt,
+                    target_dcc,
                     enabled,
                     revision: 1,
                     last_run_id: None,
@@ -267,7 +279,11 @@ fn handle_conn(stream: &mut TcpStream, state: &Arc<Mutex<SimState>>) {
 
         let json = schedules_json(&st, st.legacy_mode || st.omit_revision_in_post_response);
         let resp = format!(r#"{{"ok":true,"schedules":{}}}"#, extract_array(&json));
-        write_response(stream, 200, &resp);
+        write_response(
+            stream,
+            200,
+            st.override_post_response.as_deref().unwrap_or(&resp),
+        );
         return;
     }
 
@@ -407,8 +423,9 @@ fn schedules_json(st: &SimState, omit_revision: bool) -> String {
                 Some(id) => format!(r#","last_run_id":"{}""#, escape_json(id)),
                 None => String::new(),
             };
+            let target = s.target_dcc.as_ref().map_or("null".to_string(), |value| format!(r#""{}""#, escape_json(value)));
             format!(
-                r#"{{"id":"{}","name":"{}","schedule_expr":"{}","prompt":"{}","enabled":{},"run_count":{}{rev_field}{last_run_field}}}"#,
+                r#"{{"id":"{}","name":"{}","schedule_expr":"{}","prompt":"{}","target_dcc":{target},"enabled":{},"run_count":{}{rev_field}{last_run_field}}}"#,
                 escape_json(&s.id),
                 escape_json(&s.name),
                 escape_json(&s.schedule_expr),
@@ -699,6 +716,7 @@ fn large_u64_revisions_round_trip_without_f64_precision_loss() {
             name: "big-rev".into(),
             schedule_expr: "0 9 * * *".into(),
             prompt: "v1".into(),
+            target_dcc: None,
             enabled: false,
             revision: above_i64,
             last_run_id: None,
@@ -996,4 +1014,183 @@ fn stale_or_incomplete_evidence_stays_quiet_and_current_evidence_deduplicates() 
             .item_count,
         0
     );
+}
+
+#[test]
+fn enable_toggle_preserves_target_exact_config_and_revision_across_two_consumers() {
+    let srv = SimServer::start(false);
+    let make = |token| {
+        CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(&srv.base_url, AGENT_ID, token))
+            .unwrap()
+    };
+    let a = make(VALID_TOKEN);
+    let b = make(VALID_TOKEN);
+    for (id, target) in [("bound", Some("blender")), ("unbound", None)] {
+        let initial = ScheduleRequest {
+            id: id.into(),
+            name: "Exact goal".into(),
+            schedule_expr: "0 9 * * *".into(),
+            prompt: "Review existing result".into(),
+            enabled: false,
+        };
+        let row = a.save_schedule_checked(&initial, None).unwrap();
+        srv.state
+            .lock()
+            .unwrap()
+            .schedules
+            .get_mut(id)
+            .unwrap()
+            .target_dcc = target.map(str::to_string);
+        assert_eq!(row.revision, Some(1));
+        let enabled = a.set_schedule_enabled_checked(id, 1, true).unwrap();
+        assert_eq!(enabled.target_dcc.as_deref(), target);
+        assert_eq!(enabled.schedule.revision, Some(2));
+        assert_eq!(enabled.schedule.prompt, initial.prompt);
+        assert_eq!(enabled.schedule.name, initial.name);
+        assert_eq!(enabled.schedule.schedule_expr, initial.schedule_expr);
+        assert!(enabled.schedule.enabled);
+        let writes_before_no_op = srv.state.lock().unwrap().conditional_post_count;
+        let no_op = b.set_schedule_enabled_checked(id, 2, true).unwrap();
+        assert_eq!(no_op, enabled);
+        assert_eq!(
+            srv.state.lock().unwrap().conditional_post_count,
+            writes_before_no_op
+        );
+        let paused = b.set_schedule_enabled_checked(id, 2, false).unwrap();
+        assert!(!paused.schedule.enabled);
+        assert_eq!(paused.schedule.revision, Some(3));
+        assert_eq!(paused.target_dcc.as_deref(), target);
+        let state = srv.state.lock().unwrap();
+        assert_eq!(state.schedules[id].target_dcc.as_deref(), target);
+        assert!(!state.schedules[id].enabled);
+        let writes = state.conditional_post_count;
+        drop(state);
+        assert!(matches!(
+            a.set_schedule_enabled_checked(id, 1, true),
+            Err(ServiceError::RevisionConflict {
+                expected: 1,
+                current: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            make("wrong-token").set_schedule_enabled_checked(id, 3, true),
+            Err(ServiceError::Unauthorized { .. })
+        ));
+        assert!(matches!(
+            make("wrong-token").set_schedule_enabled_checked(id, 3, false),
+            Err(ServiceError::Unauthorized { .. })
+        ));
+        assert!(matches!(
+            a.set_schedule_enabled_checked(id, 2, false),
+            Err(ServiceError::RevisionConflict {
+                expected: 2,
+                current: 3,
+                ..
+            })
+        ));
+        assert_eq!(
+            b.set_schedule_enabled_checked(id, 3, false).unwrap(),
+            paused
+        );
+        assert_eq!(srv.state.lock().unwrap().conditional_post_count, writes);
+    }
+}
+
+#[test]
+fn enable_toggle_refuses_unknown_capability_and_malformed_snapshot_without_writes() {
+    let srv = SimServer::start_with_capability(false, Some(false));
+    let auth = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+        &srv.base_url,
+        AGENT_ID,
+        VALID_TOKEN,
+    ))
+    .unwrap();
+    let initial = ScheduleRequest {
+        id: "bound".into(),
+        name: "Goal".into(),
+        schedule_expr: "0 9 * * *".into(),
+        prompt: "Inspect".into(),
+        enabled: false,
+    };
+    auth.save_schedule_checked(&initial, None).unwrap();
+    assert!(matches!(
+        auth.set_schedule_enabled_checked("bound", 1, true),
+        Err(ServiceError::UnsupportedCapability {
+            applied_id: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        auth.set_schedule_enabled_checked("bound", 1, false),
+        Err(ServiceError::UnsupportedCapability {
+            applied_id: None,
+            ..
+        })
+    ));
+    srv.state.lock().unwrap().advertise_schedule_revision = Some(true);
+    for response in [
+        r#"{"schedules":[]}"#,
+        r#"{"schedules":[{"id":"bound","name":"Goal","schedule_expr":"0 9 * * *","prompt":"Inspect","enabled":false,"revision":1}]}"#,
+        r#"{"schedules":[{"id":"bound","name":"Goal","schedule_expr":"0 9 * * *","prompt":"Inspect","target_dcc":123,"enabled":false,"revision":1}]}"#,
+        r#"{"schedules":[{"id":"bound","name":"Goal","schedule_expr":"0 9 * * *","prompt":"Inspect","target_dcc":null,"enabled":false}]}"#,
+        r#"{"schedules":[{"id":"bound","name":"Goal","schedule_expr":"0 9 * * *","target_dcc":null,"enabled":false,"revision":1}]}"#,
+    ] {
+        srv.state.lock().unwrap().override_list_response = Some(response.into());
+        assert!(matches!(
+            auth.set_schedule_enabled_checked("bound", 1, true),
+            Err(ServiceError::UnsupportedCapability {
+                applied_id: None,
+                ..
+            })
+        ));
+    }
+    assert_eq!(srv.state.lock().unwrap().conditional_post_count, 0);
+}
+
+#[test]
+fn enable_toggle_rejects_mismatched_success_receipts_without_replay() {
+    let expected = r#"{"ok":true,"schedules":[{"id":"bound","name":"Goal","schedule_expr":"0 9 * * *","prompt":"Inspect","target_dcc":"blender","enabled":false,"revision":2}]}"#;
+    for response in [
+        expected.replace("\"blender\"", "null"),
+        expected.replace("\"Inspect\"", "\"Changed\""),
+        expected.replace("\"Goal\"", "\"Changed\""),
+        expected.replace("0 9 * * *", "0 8 * * *"),
+        expected.replace("\"enabled\":false", "\"enabled\":true"),
+        expected.replace("\"revision\":2", "\"revision\":3"),
+        expected.replace(",\"revision\":2", ""),
+        expected.replace("\"bound\"", "\"different\""),
+        expected.replace("\"ok\":true", "\"ok\":false"),
+    ] {
+        let srv = SimServer::start(false);
+        let auth = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
+            &srv.base_url,
+            AGENT_ID,
+            VALID_TOKEN,
+        ))
+        .unwrap();
+        let initial = ScheduleRequest {
+            id: "bound".into(),
+            name: "Goal".into(),
+            schedule_expr: "0 9 * * *".into(),
+            prompt: "Inspect".into(),
+            enabled: true,
+        };
+        auth.save_schedule_checked(&initial, None).unwrap();
+        {
+            let mut state = srv.state.lock().unwrap();
+            state.schedules.get_mut("bound").unwrap().target_dcc = Some("blender".into());
+            state.override_post_response = Some(response);
+        }
+        assert!(
+            matches!(auth.set_schedule_enabled_checked("bound", 1, false), Err(ServiceError::UnsupportedCapability { applied_id: Some(id), .. }) if id == "bound")
+        );
+        let state = srv.state.lock().unwrap();
+        assert_eq!(state.conditional_post_count, 1);
+        assert_eq!(
+            state.schedules["bound"].target_dcc.as_deref(),
+            Some("blender")
+        );
+        assert!(!state.schedules["bound"].enabled);
+    }
 }

@@ -124,6 +124,20 @@ ID is translated to a keyword (see the version compatibility table). Keep the
 `#21` acceptance open until an upstream identity contract and a real disposable
 cross-client readback exist.
 
+## Checked schedule enable and pause
+
+`CueMeshHttpAuthority::set_schedule_enabled_checked(id, expected_revision,
+enabled)` reads the existing schedule configuration, including the explicit
+nullable `target_dcc`, and submits only an enabled-state change using the same
+revision-checked save endpoint. It confirms the returned ID, name, cron, prompt,
+target, enabled state and exact resulting revision. A validated no-op returns the
+unchanged observed revision without a POST.
+An unsupported or incomplete preflight sends no write. A mismatched successful
+HTTP receipt carries `applied_id`; inspect the authority before retrying. The
+SDK adds no schedule storage or executor. Consumers should use the same
+existing authorized CueMesh endpoint and must not route a durable pause through
+local call-stop or legacy reminder actions.
+
 ## Install from a candidate source artifact
 
 Pull-request and manual **SDK candidate** workflow runs stage a source
@@ -217,9 +231,26 @@ Set `PERSONAL_AGENT_DISPOSABLE_AUTHORITY=0.20.0`,
 
 ```sh
 cargo test -p personal-agent-core --features http-adapter --locked \
-  --test released_cuemesh_020 -- --ignored --nocapture
+  --test released_cuemesh_020 released_cuemesh_020_two_client_sdk_contract -- --ignored --exact --nocapture
 ```
 
 The test requires an empty schedule store and mutates only the disposable
-fixture. Stop that service after the test. This does not replace product,
-account, restart, or release gates.
+fixture. Stop that service after the test.
+
+For `released_cuemesh_020_schedule_enable_preserves_config`, start a different
+fresh disposable authority with the same synthetic agent and isolated settings.
+Seed precisely two disabled personal schedules through `POST
+/api/v1/personal/sdk-compat-fixture/schedules`: IDs `sdk-targeted` and
+`sdk-unbound`, valid far-future cron (e.g. `0 0 1 1 *` if not January 1),
+nonempty name/prompt, explicit targets `"blender"` and `null` respectively,
+and initial revision 1. No task execution or real account is needed. Set the
+fixture variables for this new authority and run only the seeded test:
+
+```sh
+cargo test -p personal-agent-core --features http-adapter --locked \
+  --test released_cuemesh_020 released_cuemesh_020_schedule_enable_preserves_config -- --ignored --exact --nocapture
+```
+
+Stop the second service after the test. Do not run both ignored tests in one
+store; their required initial schedule states are mutually exclusive. Neither
+fixture replaces product, account, restart, or release gates.
