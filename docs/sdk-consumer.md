@@ -188,7 +188,12 @@ tar -xzf personal-agent-core-0.1.0-candidate.RUN_ID.tar.gz
 Read `SOURCE_PROVENANCE.json` in the archive and compare its `source_commit`
 against the reviewed commit. The label is not a release tag; registry
 publishing remains disabled. The separate candidate-tag workflow may attach
-artifacts to an approved draft release without publishing it.
+the same five verified files to an approved draft release without publishing
+it: the source archive and SHA-256 manifest, native `.crate`, its SHA-256
+manifest and `PACKAGE_PROVENANCE.json`. The package provenance must link the
+actual source archive and native crate digests to the exact candidate tag and
+commit. Existing published releases are not replaced; the candidate draft may
+be restaged. No registry upload is performed.
 
 ```toml
 [dependencies]
