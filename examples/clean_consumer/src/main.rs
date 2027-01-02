@@ -4,10 +4,12 @@
 //! verifies that a legacy/unknown authority fails closed before any conditional
 //! write is sent. No real account, network service, or model call is used.
 
-use personal_agent_core::{CUEMESH_READINESS_TARGET_VERSION, CUEMESH_TARGET_VERSION};
-use personal_agent_core::readiness::ReadinessState;
 use personal_agent_core::http_adapter::{CueMeshHttpAuthority, HttpAdapterConfig, ScheduleRequest};
+use personal_agent_core::readiness::{
+    ReadinessState, RuntimeSelection, project_agent_run_options, project_model_catalog,
+};
 use personal_agent_core::service::ServiceError;
+use personal_agent_core::{CUEMESH_READINESS_TARGET_VERSION, CUEMESH_TARGET_VERSION};
 
 fn main() {
     assert_eq!(CUEMESH_TARGET_VERSION, "0.19.0");
@@ -17,6 +19,25 @@ fn main() {
     )
     .expect("v0.20.0 snapshot");
     assert_eq!(projected.state, ReadinessState::NoRuntime);
+    let catalog = project_model_catalog(
+        r#"{"agents":[{"agent":"clean-consumer-agent","default_model":"model-1","models":["model-1"],"efforts":["medium"],"tiers":["standard"]}]}"#,
+    )
+    .expect("catalog snapshot");
+    let run_options = project_agent_run_options(
+        "clean-consumer-agent",
+        r#"{"models":["model-1"],"efforts":["medium"],"tiers":["standard"]}"#,
+    )
+    .expect("run-options snapshot");
+    let selected = RuntimeSelection {
+        agent_id: "clean-consumer-agent".into(),
+        model: None,
+        effort: Some("MEDIUM".into()),
+        tier: Some("standard".into()),
+    }
+    .normalize(None, Some(&catalog), Some(&run_options))
+    .expect("normalized selection");
+    assert_eq!(selected.model.as_deref(), Some("model-1"));
+    assert_eq!(selected.effort.as_deref(), Some("medium"));
     let authority = CueMeshHttpAuthority::new(HttpAdapterConfig::loopback(
         "http://127.0.0.1:1",
         "clean-consumer-agent",

@@ -31,11 +31,18 @@ values pass preflight and may return `ServiceError::RevisionConflict`).
   - `memory`: provenance-aware recall and correction contracts;
   - `service`: thin `UpstreamAuthority` facade with two disposable client
     adapters (`cli`, `panel`);
-  - `readiness`: provider-neutral first-run runtime and model readiness
-    projection over the read-only CueMesh `v0.20.0` `GET /api/v1/runtimes`
-    snapshot (`discovery_pending`, `local_discovery.runtimes`, `runtimes[].entrypoints`,
-    `installed_commands`, `default_agent_id`); no session launch, account access,
-    credential storage, or scheduler;
+  - `readiness`: provider-neutral first-run runtime readiness, unified model
+    catalog (`GET /api/v1/models/catalog`), agent run-options
+    (`GET /api/v1/agents/{id}/run-options`), and upstream-only
+    `RuntimeSelection` validation/normalization projections over read-only
+    CueMesh endpoints (`discovery_pending`, `local_discovery.runtimes`,
+    `runtimes[].entrypoints`, `installed_commands`, `default_agent_id`); no
+    session launch, hardcoded model lists, account access, credential storage,
+    or scheduler;
+  - `kv-cache`: zero-dependency, provider-neutral 4-modality (text, image,
+    audio, video) prompt/prefix KV-cache coordination, keyframe-priority
+    hysteresis compaction, audio delta cursors, and bounded LRU tile
+    deduplication (`PrefixKvLane`, `KvCacheEngine`, `ContentLruCache`);
   - `http-adapter`: opt-in synchronous HTTP/1.1 adapter restricted to loopback
     CueMesh `v0.19.0` personal, schedule-revision, notification, user-task,
     discovery, subagent, and memory endpoints with fail-closed capability
@@ -43,7 +50,9 @@ values pass preflight and may return `ServiceError::RevisionConflict`).
     `false`, or undeclared servers without numeric `revision` evidence return
     `UnsupportedCapability`; numeric `revision` records allow the conditional
     request, which may return `RevisionConflict`). Also exposes read-only
-    `first_run_readiness(refresh)` projecting the `v0.20.0` discovery snapshot.
+    `first_run_readiness(refresh)`, `model_catalog(agent_id, refresh)`, and
+    `agent_run_options(agent_id)` fetchers (with graceful `Ok(None)` on HTTP
+    `404` when talking to older CueMesh releases).
 - Deterministic CI on Ubuntu and Windows plus local `vx just check` covering
   each feature combination and the full workspace.
 - Versioned **unpublished** source candidate artifacts from pull requests or

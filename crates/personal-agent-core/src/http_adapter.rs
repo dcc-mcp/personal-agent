@@ -30,7 +30,11 @@ use crate::http_wire::{
 };
 use crate::memory::{CorrectionRequest, MemoryUpdatePayload, build_correction};
 use crate::projection::{TaskPhase, UpstreamReferences};
-use crate::readiness::{FirstRunReadiness, project_first_run_readiness};
+use crate::readiness::{
+    AgentRunOptionsSnapshot, FirstRunReadiness, ModelCatalogSnapshot,
+    project_agent_run_options_value, project_first_run_readiness_value,
+    project_model_catalog_value,
+};
 use crate::service::{
     DelegationRecord, DelegationRequest, ServiceError, SessionSnapshot, TaskIntent, TaskIntentHint,
     UpstreamAuthority,
@@ -971,7 +975,71 @@ impl CueMeshHttpAuthority {
             "/api/v1/runtimes"
         };
         let value = self.request_json("GET", path, None, None, None)?;
-        project_first_run_readiness(&value.to_json_string())
+        project_first_run_readiness_value(&value)
+            .map_err(|reason| ServiceError::Transport { reason })
+    }
+
+    /// Fetch the read-only unified model catalog via
+    /// `GET /api/v1/models/catalog[?agent={id}][&refresh=true]`.
+    ///
+    /// Returns `Ok(None)` when talking to an older CueMesh release that returns
+    /// HTTP `404` for this endpoint. Auth errors (`401`/`403`), transport
+    /// failures, and malformed JSON schemas fail closed.
+    pub fn model_catalog(
+        &self,
+        agent_id: Option<&str>,
+        refresh: bool,
+    ) -> Result<Option<ModelCatalogSnapshot>, ServiceError> {
+        let trimmed_agent = match agent_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                require_non_empty("agent_id", trimmed)?;
+                validate_header_value("agent_id", trimmed)?;
+                Some(trimmed)
+            }
+            None => None,
+        };
+        let path = match (trimmed_agent, refresh) {
+            (Some(id), true) => format!(
+                "/api/v1/models/catalog?agent={}&refresh=true",
+                encode_path_segment(id)
+            ),
+            (Some(id), false) => {
+                format!("/api/v1/models/catalog?agent={}", encode_path_segment(id))
+            }
+            (None, true) => "/api/v1/models/catalog?refresh=true".to_string(),
+            (None, false) => "/api/v1/models/catalog".to_string(),
+        };
+        let Some(value) = self.request_optional_json(&path, trimmed_agent)? else {
+            return Ok(None);
+        };
+        project_model_catalog_value(&value, trimmed_agent)
+            .map(Some)
+            .map_err(|reason| ServiceError::Transport { reason })
+    }
+
+    /// Fetch read-only run-control options for one agent via
+    /// `GET /api/v1/agents/{id}/run-options`.
+    ///
+    /// Returns `Ok(None)` gracefully on HTTP `404` (older CueMesh releases or
+    /// unconfigured agents). Auth errors (`401`/`403`), transport failures, and
+    /// malformed JSON schemas fail closed.
+    pub fn agent_run_options(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<AgentRunOptionsSnapshot>, ServiceError> {
+        let trimmed = agent_id.trim();
+        require_non_empty("agent_id", trimmed)?;
+        validate_header_value("agent_id", trimmed)?;
+        let path = format!(
+            "/api/v1/agents/{}/run-options",
+            encode_path_segment(trimmed)
+        );
+        let Some(value) = self.request_optional_json(&path, Some(trimmed))? else {
+            return Ok(None);
+        };
+        project_agent_run_options_value(trimmed, &value)
+            .map(Some)
             .map_err(|reason| ServiceError::Transport { reason })
     }
 
@@ -1351,6 +1419,26 @@ impl CueMeshHttpAuthority {
             self.timeout,
         )?;
         decode_response(resp.status, &resp.body, task_id, None)
+    }
+
+    fn request_optional_json(
+        &self,
+        path_and_query: &str,
+        resource_id: Option<&str>,
+    ) -> Result<Option<JsonValue>, ServiceError> {
+        let resp = send_request(
+            &self.endpoint,
+            "GET",
+            path_and_query,
+            &self.bearer_token,
+            None,
+            None,
+            self.timeout,
+        )?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        decode_response(resp.status, &resp.body, resource_id, None).map(Some)
     }
 
     fn request_schedule_json(
