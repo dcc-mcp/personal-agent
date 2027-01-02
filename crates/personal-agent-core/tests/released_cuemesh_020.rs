@@ -61,6 +61,10 @@ fn released_cuemesh_020_two_client_sdk_contract() {
     let old = a
         .save_schedule_checked(&goal, None)
         .expect("create disabled goal");
+    assert_eq!(
+        old.prompt, goal.prompt,
+        "authority must persist the original goal"
+    );
     let old_revision = old.revision.expect("authority-issued revision");
     assert_eq!(
         b.list_schedules().expect("second client read"),
@@ -72,6 +76,14 @@ fn released_cuemesh_020_two_client_sdk_contract() {
         .expect("second-client revision update");
     let revision = current.revision.expect("updated revision");
     assert!(revision > old_revision);
+    assert_eq!(
+        current.prompt, goal.prompt,
+        "authority must persist the edited goal"
+    );
+    assert_ne!(
+        current.prompt, old.prompt,
+        "an advancing revision alone is insufficient"
+    );
     assert!(matches!(
         a.run_schedule_now(&goal.id, Some(old_revision)),
         Err(ServiceError::RevisionConflict { expected, current: observed, .. })
