@@ -57,7 +57,9 @@ values pass preflight and may return `ServiceError::RevisionConflict`).
   each feature combination and the full workspace.
 - Versioned **unpublished** source candidate artifacts from pull requests or
   manual workflow runs. The archive records the exact Git commit and SHA-256
-  provenance, and an independent consumer links the selected features. `publish = false`
+  provenance, and independent clean consumer profiles link the selected features from the
+  native Cargo package on Windows and Ubuntu. It includes MIT license and crate
+  README, exact package checksums and source provenance. `publish = false`
   remains set until SDK-level live acceptance and release gates pass.
 
 ## What is not verified in this repository
