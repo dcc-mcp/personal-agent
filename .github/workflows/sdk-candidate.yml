@@ -12,7 +12,7 @@ permissions: {}
 jobs:
   candidate:
     if: startsWith(github.ref, 'refs/tags/')
-    name: Stage verified candidate source artifact
+    name: Stage verified candidate SDK artifacts
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -48,12 +48,14 @@ jobs:
           fi
           echo "archive=${archives[0]}" >> "$GITHUB_OUTPUT"
 
-      - name: Verify clean consumer against exact staged archive
+      - name: Verify clean consumers and stage the native crate
         env:
           ARCHIVE_PATH: ${{ steps.stage.outputs.archive }}
-        run: python3 scripts/verify_clean_consumer.py --artifact "${ARCHIVE_PATH}" --checksums dist/SHA256SUMS.txt --source-commit "$(git rev-parse HEAD)"
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_clean_consumer.py --artifact "${ARCHIVE_PATH}" --checksums dist/SHA256SUMS.txt --source-commit "$(git rev-parse HEAD)" --package-output dist
 
-      - name: Attach staged artifact to the candidate draft release
+      - name: Attach verified SDK artifacts to the candidate draft release
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -65,16 +67,42 @@ jobs:
             echo "Refusing to upload non-candidate tag '$tag'." >&2
             exit 1
           fi
+          version="${tag#v}"
+          package="dist/personal-agent-core-${version%-candidate.*}.crate"
+          assets=("${ARCHIVE_PATH}" dist/SHA256SUMS.txt "$package" dist/PACKAGE_SHA256SUMS.txt dist/PACKAGE_PROVENANCE.json)
+          # Recheck the exact bundle crossing the draft-upload boundary.
+          python3 - "$tag" "$(git rev-parse HEAD)" "${assets[@]}" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+
+          tag, commit = sys.argv[1:3]
+          archive, source_checksums, crate, package_checksums, provenance = map(Path, sys.argv[3:])
+          version = tag[1:].split("-candidate.", 1)[0]
+          if archive.name != f"personal-agent-core-{tag[1:]}.tar.gz" or crate.name != f"personal-agent-core-{version}.crate":
+              raise SystemExit("candidate artifact names do not match the tag")
+          if not all(path.is_file() and path.stat().st_size for path in (archive, source_checksums, crate, package_checksums, provenance)):
+              raise SystemExit("candidate artifact bundle is missing or empty")
+          source_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          crate_digest = hashlib.sha256(crate.read_bytes()).hexdigest()
+          if (source_checksums.read_text() != f"{source_digest}  {archive.name}\n"
+                  or package_checksums.read_text() != f"{crate_digest}  {crate.name}\n"
+                  or json.loads(provenance.read_text()) != {
+                      "candidate": tag, "sdk_version": version, "source_commit": commit,
+                      "source_archive_sha256": source_digest, "package_sha256": crate_digest,
+                      "published": False,
+                  }):
+              raise SystemExit("candidate artifact checksums or provenance do not match")
+          PY
           if gh release view "$tag" >/dev/null 2>&1; then
             if [ "$(gh release view "$tag" --json isDraft --jq .isDraft)" != "true" ]; then
               echo "Release $tag is already published. Refusing to replace its assets." >&2
               exit 1
             fi
-            gh release upload "$tag" "${ARCHIVE_PATH}" dist/SHA256SUMS.txt --clobber
+            gh release upload "$tag" "${assets[@]}" --clobber
           else
             gh release create "$tag" --draft --title "Candidate SDK $tag" \
-              --notes "Unpublished candidate source artifact for packaging validation only. Not a production release and not live CueMesh 0.19.0 acceptance." \
-              "${ARCHIVE_PATH}" dist/SHA256SUMS.txt
+              --notes "Unpublished source and native SDK artifacts for packaging validation only. Not a production release and not live CueMesh 0.19.0 acceptance." \
+              "${assets[@]}"
           fi
 
   source-candidate:
